@@ -96,6 +96,15 @@ pip install pydantic
 
 </Code>
 
+<Code rust>
+
+```bash
+# serde reads the JSON. This crate names the field that has the wrong type.
+cargo add serde_path_to_error@0.1
+```
+
+</Code>
+
 <Only python>
 
 Pydantic came along with FastAPI, so this command only makes sure it is there.
@@ -105,6 +114,12 @@ Pydantic came along with FastAPI, so this command only makes sure it is there.
 <Only go>
 
 Go needs no validation library here: you describe the body with a struct and write the checks yourself, so the error words are yours.
+
+</Only>
+
+<Only rust>
+
+Rust needs no validation library here: `serde` checks the types against your struct, and you write the length checks yourself.
 
 </Only>
 
@@ -175,6 +190,37 @@ func checkTitle(title string) (string, error) {
 
 </Code>
 
+<Code rust>
+
+```rust
+use serde::Deserialize;
+
+// An Option stays None when the client did not send the field.
+#[derive(Deserialize)]
+struct CreateTodo {
+    title: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpdateTodo {
+    title: Option<String>,
+    done: Option<bool>,
+}
+
+// check_title trims a title and checks its length.
+// (The full program below defines Failure and bad_request.)
+fn check_title(title: &str) -> Result<String, Failure> {
+    let title = title.trim();
+    let length = title.chars().count();
+    if !(1..=200).contains(&length) {
+        return Err(bad_request("title: must be 1 to 200 characters"));
+    }
+    Ok(title.to_string())
+}
+```
+
+</Code>
+
 <Only node>
 
 `z.string().trim().min(1).max(200)` reads left to right: text, trimmed, at least 1 character, at most 200. `.optional()` means the key may be missing. `z.object({ ... })` describes an object with those keys. Keys the client sends that are not in the schema are dropped, so a client cannot sneak in an `id`.
@@ -190,6 +236,12 @@ A Pydantic **model** is a `class` that lists the fields you accept, with their t
 <Only go>
 
 The struct says which keys you accept; other keys are dropped, so a client cannot sneak in an `id`. A pointer (`*string`, `*bool`) stays `nil` when the key is missing.
+
+</Only>
+
+<Only rust>
+
+`#[derive(Deserialize)]` lets `serde` fill the struct from JSON; other keys are dropped, so a client cannot sneak in an `id`. An `Option` stays `None` when the key is missing.
 
 </Only>
 
@@ -656,6 +708,221 @@ func main() {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/main.rs
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::{Json, Router, routing::get};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+#[derive(Clone, Serialize)]
+struct Todo {
+    id: i64,
+    title: String,
+    done: bool,
+}
+
+// An Option stays None when the client did not send the field.
+#[derive(Deserialize)]
+struct CreateTodo {
+    title: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpdateTodo {
+    title: Option<String>,
+    done: Option<bool>,
+}
+
+#[derive(Default)]
+struct Store {
+    todos: Vec<Todo>,
+    last_id: i64,
+}
+
+// Requests run at the same time, so a lock guards the store.
+type Shared = Arc<Mutex<Store>>;
+
+// An error answer is a status and a JSON body.
+type Failure = (StatusCode, Json<Value>);
+
+fn failure(status: StatusCode, message: &str) -> Failure {
+    (status, Json(json!({ "error": message })))
+}
+
+fn bad_request(message: &str) -> Failure {
+    failure(StatusCode::BAD_REQUEST, message)
+}
+
+// read_body reads a JSON object into T. Its errors name a field, never a value.
+fn read_body<T: DeserializeOwned>(body: Result<Json<Value>, JsonRejection>) -> Result<T, Failure> {
+    let mut fields = match body {
+        Ok(Json(Value::Object(fields))) => fields,
+        Err(JsonRejection::MissingJsonContentType(_)) => {
+            return Err(bad_request("Content-Type must be application/json"));
+        }
+        _ => return Err(bad_request("Request body is not valid JSON")),
+    };
+    // A null field counts as a missing one.
+    fields.retain(|_, value| !value.is_null());
+
+    let body = Value::Object(fields);
+    serde_path_to_error::deserialize(&body).map_err(|error| {
+        let field = error.path().to_string();
+        let kind = match body.get(&field) {
+            Some(Value::Number(_)) => "number",
+            Some(Value::Bool(_)) => "bool",
+            Some(Value::String(_)) => "string",
+            Some(Value::Array(_)) => "array",
+            Some(Value::Object(_)) => "object",
+            _ => return bad_request("Request body is not valid JSON"),
+        };
+        bad_request(&format!("{field}: wrong type, got {kind}"))
+    })
+}
+
+// check_title trims a title and checks its length.
+fn check_title(title: &str) -> Result<String, Failure> {
+    let title = title.trim();
+    let length = title.chars().count();
+    if !(1..=200).contains(&length) {
+        return Err(bad_request("title: must be 1 to 200 characters"));
+    }
+    Ok(title.to_string())
+}
+
+fn parse_id(id_text: &str) -> Result<i64, Failure> {
+    id_text
+        .parse()
+        .map_err(|_| bad_request("id must be a whole number"))
+}
+
+// find_todo returns the position of the todo in the list.
+fn find_todo(todos: &[Todo], id: i64) -> Result<usize, Failure> {
+    todos
+        .iter()
+        .position(|todo| todo.id == id)
+        .ok_or_else(|| failure(StatusCode::NOT_FOUND, "Todo not found"))
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+async fn list_todos(
+    State(store): State<Shared>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Vec<Todo>>, Failure> {
+    let done = match query.get("done").map(String::as_str) {
+        None => None,
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        Some(_) => return Err(bad_request("done must be true or false")),
+    };
+    let store = store.lock().await;
+    let matching = store
+        .todos
+        .iter()
+        .filter(|todo| done.is_none_or(|done| todo.done == done))
+        .cloned()
+        .collect();
+    Ok(Json(matching))
+}
+
+async fn get_todo(
+    State(store): State<Shared>,
+    Path(id): Path<String>,
+) -> Result<Json<Todo>, Failure> {
+    let id = parse_id(&id)?;
+    let store = store.lock().await;
+    let i = find_todo(&store.todos, id)?;
+    Ok(Json(store.todos[i].clone()))
+}
+
+async fn create_todo(
+    State(store): State<Shared>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Todo>, Failure> {
+    let body: CreateTodo = read_body(body)?;
+    let Some(title) = body.title else {
+        return Err(bad_request("title: is required"));
+    };
+    let title = check_title(&title)?;
+
+    let mut store = store.lock().await;
+    store.last_id += 1;
+    let todo = Todo {
+        id: store.last_id,
+        title,
+        done: false,
+    };
+    store.todos.push(todo.clone());
+    Ok(Json(todo))
+}
+
+async fn update_todo(
+    State(store): State<Shared>,
+    Path(id): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Todo>, Failure> {
+    let id = parse_id(&id)?;
+    let body: UpdateTodo = read_body(body)?;
+    let title = body.title.as_deref().map(check_title).transpose()?;
+
+    let mut store = store.lock().await;
+    let i = find_todo(&store.todos, id)?;
+    if let Some(title) = title {
+        store.todos[i].title = title;
+    }
+    if let Some(done) = body.done {
+        store.todos[i].done = done;
+    }
+    Ok(Json(store.todos[i].clone()))
+}
+
+async fn delete_todo(
+    State(store): State<Shared>,
+    Path(id): Path<String>,
+) -> Result<Json<Todo>, Failure> {
+    let id = parse_id(&id)?;
+    let mut store = store.lock().await;
+    let i = find_todo(&store.todos, id)?;
+    Ok(Json(store.todos.remove(i)))
+}
+
+#[tokio::main]
+async fn main() {
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/todos", get(list_todos).post(create_todo))
+        .route(
+            "/todos/{id}",
+            get(get_todo).patch(update_todo).delete(delete_todo),
+        )
+        .with_state(Shared::default());
+
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .expect("could not listen on the port");
+    println!("Server listening on port {port}");
+    axum::serve(listener, app)
+        .await
+        .expect("the server stopped");
+}
+```
+
+</Code>
+
 The two sample todos are gone: the list now starts empty, and a counter hands out ids 1, 2, 3, and so on. An id is never used twice, even after a delete.
 
 Read what is new.
@@ -692,6 +959,13 @@ FastAPI answers failed validation with status `422` and its own `{"detail": [...
 
 1. `readBody` parses the JSON into the struct. It names the field when the type is wrong, and answers `Request body is not valid JSON` for broken JSON.
 2. `badRequest` sends `400` with `{"error": ...}`, and the `return` after it stops the handler. In `PATCH`, the id and body are checked before the todo is looked up.
+
+</Only>
+
+<Only rust>
+
+1. `read_body` turns every body axum refuses into `400` with `{"error": ...}`, and names the field when a type is wrong.
+2. The id arrives as text, so `parse_id` can answer `400` in the same shape. A `?` after a helper returns its error at once.
 
 </Only>
 

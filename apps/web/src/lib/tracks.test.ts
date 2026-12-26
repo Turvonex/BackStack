@@ -172,7 +172,7 @@ describe("findCodePairProblems", () => {
 });
 
 /** Lessons from RUST_FROM_ORDER up to this order must have Rust code; each batch of Rust lessons raises it. */
-const RUST_LESSONS_THROUGH = 3;
+const RUST_LESSONS_THROUGH = 10;
 
 describe("repository content", () => {
   let lessons: Awaited<ReturnType<typeof listTrackLessons>> = [];
