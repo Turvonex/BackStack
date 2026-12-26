@@ -47,6 +47,19 @@ go get github.com/jackc/pgx/v5/pgxpool@v5.14.0 github.com/joho/godotenv
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo new versions-demo
+cd versions-demo
+cargo add axum@0.8 serde_json@1.0 dotenvy@0.15
+cargo add serde@1.0 --features derive
+cargo add tokio@1.55 --features macros,rt-multi-thread,net
+cargo add sqlx@0.9 --no-default-features --features runtime-tokio,tls-rustls,postgres,derive
+```
+
+</Code>
+
 Make a file named `.env` with the address of your Postgres database, and keep it out of Git:
 
 ```bash
@@ -440,6 +453,187 @@ func main() {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/main.rs
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde::Serialize;
+use serde_json::json;
+use sqlx::PgPool;
+
+#[derive(Serialize)]
+struct PlanV1 {
+    id: String,
+    name: String,
+    price: i32,
+}
+
+#[derive(Serialize)]
+struct Price {
+    cents: i32,
+    currency: &'static str,
+    version: i32,
+}
+
+#[derive(Serialize)]
+struct PlanV2 {
+    id: String,
+    name: String,
+    price: Price,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct Subscription {
+    customer: String,
+    plan: String,
+    cents: i32,
+    #[serde(rename = "priceVersion")]
+    #[sqlx(rename = "version")]
+    price_version: i32,
+}
+
+struct AppError {
+    status: StatusCode,
+    message: String,
+}
+
+impl AppError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        AppError {
+            status,
+            message: message.into(),
+        }
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+// Any other error is a 500. The details stay in your log.
+impl<E: std::error::Error> From<E> for AppError {
+    fn from(error: E) -> Self {
+        eprintln!("{error}");
+        AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+    }
+}
+
+// latest_prices reads the newest price of each plan.
+async fn latest_prices(pool: &PgPool) -> Result<Vec<PlanV2>, sqlx::Error> {
+    let rows: Vec<(String, String, i32, i32)> = sqlx::query_as(
+        "select distinct on (p.id) p.id, p.name, r.cents, r.version
+         from plans p join plan_prices r on r.plan_id = p.id
+         order by p.id, r.version desc",
+    )
+    .fetch_all(pool)
+    .await?;
+    let plans = rows.into_iter().map(|(id, name, cents, version)| PlanV2 {
+        id,
+        name,
+        price: Price {
+            cents,
+            currency: "usd",
+            version,
+        },
+    });
+    Ok(plans.collect())
+}
+
+async fn send_plans(pool: &PgPool, version: u8) -> Result<Response, AppError> {
+    let plans = latest_prices(pool).await?;
+    if version == 1 {
+        let headers = [
+            // Unix time: 1 December 2026
+            ("Deprecation", "@1796083200"),
+            ("Sunset", "Thu, 01 Jul 2027 00:00:00 GMT"),
+            ("Link", r#"</v2/plans>; rel="successor-version""#),
+        ];
+        let old: Vec<PlanV1> = plans
+            .into_iter()
+            .map(|p| PlanV1 {
+                id: p.id,
+                name: p.name,
+                price: p.price.cents,
+            })
+            .collect();
+        return Ok((headers, Json(old)).into_response());
+    }
+    Ok(Json(json!({ "plans": plans })).into_response())
+}
+
+async fn plans_v1(State(pool): State<PgPool>) -> Result<Response, AppError> {
+    send_plans(&pool, 1).await
+}
+
+async fn plans_v2(State(pool): State<PgPool>) -> Result<Response, AppError> {
+    send_plans(&pool, 2).await
+}
+
+async fn plans_by_header(State(pool): State<PgPool>, headers: HeaderMap) -> Response {
+    let wanted = headers.get("API-Version").map(|value| value.as_bytes());
+    let answer = match wanted {
+        None | Some(b"" | b"1") => send_plans(&pool, 1).await,
+        Some(b"2") => send_plans(&pool, 2).await,
+        _ => Err(AppError::new(
+            StatusCode::BAD_REQUEST,
+            "API-Version must be 1 or 2",
+        )),
+    };
+    ([(header::VARY, "API-Version")], answer).into_response()
+}
+
+// show_subscription says what one customer pays: the price row they signed up with.
+async fn show_subscription(
+    State(pool): State<PgPool>,
+    Path(customer): Path<String>,
+) -> Result<Json<Subscription>, AppError> {
+    let found: Option<Subscription> = sqlx::query_as(
+        "select s.customer, r.plan_id as plan, r.cents, r.version
+         from subscriptions s join plan_prices r on r.id = s.price_id
+         where s.customer = $1",
+    )
+    .bind(customer)
+    .fetch_optional(&pool)
+    .await?;
+    let Some(subscription) = found else {
+        return Err(AppError::new(StatusCode::NOT_FOUND, "No subscription"));
+    };
+    Ok(Json(subscription))
+}
+
+#[tokio::main]
+async fn main() {
+    dotenvy::dotenv().ok();
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL is not set");
+    let pool = PgPool::connect_lazy(&database_url).expect("DATABASE_URL is not valid");
+
+    let app = Router::new()
+        .route("/v1/plans", get(plans_v1))
+        .route("/v2/plans", get(plans_v2))
+        .route("/plans", get(plans_by_header))
+        .route("/subscriptions/{customer}", get(show_subscription))
+        .with_state(pool);
+
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .expect("could not listen on the port");
+    println!("Server listening on port {port}");
+    axum::serve(listener, app)
+        .await
+        .expect("the server stopped");
+}
+```
+
+</Code>
+
 ## 4. Run it
 
 <Code node>
@@ -462,6 +656,14 @@ python main.py
 
 ```bash
 go run .
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo run
 ```
 
 </Code>

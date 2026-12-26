@@ -48,6 +48,19 @@ go get github.com/jackc/pgx/v5/pgxpool@v5.14.0 github.com/joho/godotenv
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo new sandbox-demo
+cd sandbox-demo
+cargo add axum@0.8 serde_json@1.0 dotenvy@0.15
+cargo add serde@1.0 --features derive
+cargo add tokio@1.55 --features macros,rt-multi-thread,net
+cargo add sqlx@0.9 --no-default-features --features runtime-tokio,tls-rustls,postgres,derive
+```
+
+</Code>
+
 ## 2. A separate test database
 
 Run this once in your database's SQL editor. It is empty, so run your schema in it too.
@@ -222,6 +235,84 @@ func main() {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/main.rs
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde::Serialize;
+use serde_json::json;
+use sqlx::PgPool;
+
+#[derive(Clone)]
+struct AppState {
+    pool: PgPool,
+    production: bool,
+}
+
+#[derive(Serialize)]
+struct Mode {
+    production: bool,
+    database: String,
+}
+
+// Which copy of the app is this? Remove it, or protect it, on a public server.
+async fn mode(State(state): State<AppState>) -> Response {
+    let database = sqlx::query_scalar("select current_database()")
+        .fetch_one(&state.pool)
+        .await;
+    match database {
+        Ok(database) => Json(Mode {
+            production: state.production,
+            database,
+        })
+        .into_response(),
+        Err(error) => {
+            eprintln!("{error}");
+            let body = Json(json!({ "error": "Internal Server Error" }));
+            (StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    dotenvy::dotenv().ok();
+    let production = std::env::var("APP_ENV").as_deref() == Ok("production");
+    let stripe_key = std::env::var("STRIPE_SECRET_KEY").unwrap_or_default();
+    let test_key = stripe_key.starts_with("sk_test_") || stripe_key.starts_with("rk_test_");
+
+    if !production && !test_key {
+        eprintln!(
+            "Refusing to start: outside production, STRIPE_SECRET_KEY must be a test key (sk_test_ or rk_test_)."
+        );
+        std::process::exit(1);
+    }
+
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL is not set");
+    let pool = PgPool::connect_lazy(&database_url).expect("DATABASE_URL is not valid");
+
+    let app = Router::new()
+        .route("/mode", get(mode))
+        .with_state(AppState { pool, production });
+
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .expect("could not listen on the port");
+    println!("Server listening on port {port}");
+    axum::serve(listener, app)
+        .await
+        .expect("the server stopped");
+}
+```
+
+</Code>
+
 ## 4. Run it and check
 
 <Code node>
@@ -244,6 +335,14 @@ python main.py
 
 ```bash
 go run .
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo run
 ```
 
 </Code>
@@ -281,6 +380,15 @@ STRIPE_SECRET_KEY="sk_live_..." python main.py
 ```bash
 STRIPE_SECRET_KEY="sk_live_..." go run .
 # PowerShell: $env:STRIPE_SECRET_KEY="sk_live_..."; go run .
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+STRIPE_SECRET_KEY="sk_live_..." cargo run
+# PowerShell: $env:STRIPE_SECRET_KEY="sk_live_..."; cargo run
 ```
 
 </Code>
