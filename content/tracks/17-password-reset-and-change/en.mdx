@@ -70,6 +70,12 @@ create table password_resets (
 
 Run it on your real database, and also on your **test database**: open the SQL Editor of your `notes-test` project (T12), paste the contents of `004_password_resets.sql` and run it. The tests below empty `password_resets`, and without the table in the test database every test would fail. Node learners can instead run `npx tsx --env-file=.env.test run-sql.ts 004_password_resets.sql`.
 
+<Only rust>
+
+In Rust, run it on your real database with `cargo run --bin run-sql -- 004_password_resets.sql`.
+
+</Only>
+
 ## The fake mailer
 
 A real server sends an email. That needs an email account, a sending service and often a domain, which you do not have yet. So your server will **pretend to send an email**: it prints the link in the server's log. You read the link in your terminal and use it, which is exactly what a person would do with an email. The function is small and lives in one place, so that later you can replace it with a real one and change nothing else:
@@ -104,6 +110,26 @@ def send_reset_email(email: str, token: str) -> None:
 func sendResetEmail(email, token string) {
 	link := fmt.Sprintf("http://localhost:%s/reset-password?token=%s", config.port, token)
 	fmt.Printf("[fake mailer] To: %s. Reset link: %s\n", email, link)
+}
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs
+// In a test build, each mail is also kept here, so a test can read it.
+#[cfg(test)]
+pub static MAILED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+// The fake mailer. It prints a working secret, so replace it before real people sign up.
+fn send_reset_email(port: &str, email: &str, token: &str) {
+    let link = format!("http://localhost:{port}/reset-password?token={token}");
+    let line = format!("[fake mailer] To: {email}. Reset link: {link}");
+    println!("{line}");
+    #[cfg(test)]
+    MAILED.lock().unwrap().push(line);
 }
 ```
 
@@ -271,6 +297,85 @@ In `requireLogin`, replace the `next.ServeHTTP(...)` line with:
 ```
 
 4. Go needs no helper for transactions: `pgx.BeginFunc` commits when your function returns `nil`, and rolls back when it returns an error.
+
+</Only>
+
+<Only rust>
+
+Make these changes.
+
+1. The mailer needs the port, so the settings join `AppState`:
+
+```rust
+// src/config.rs: add this line above pub struct Settings
+#[derive(Clone, Default)]
+
+// src/app.rs: add this use line, and the config field
+use crate::config::Settings;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: PgPool,
+    pub config: Settings,
+}
+
+// src/main.rs: these two lines change
+let port = config.port.clone();
+axum::serve(listener, new_app(AppState { pool, config }))
+```
+
+2. One password rule in one place, and the request types, in `app.rs`. In `signup`, change the `check_length("password", &body.password, 8, 200)?` line:
+
+```rust
+// src/app.rs
+// The rule for a new password, in one place.
+fn check_new_password(field: &str, value: &str) -> Result<(), AppError> {
+    check_length(field, value, 8, 200)
+}
+
+#[derive(Deserialize)]
+struct ForgotBody {
+    #[serde(default)]
+    email: String,
+}
+
+#[derive(Deserialize)]
+struct ResetBody {
+    #[serde(default)]
+    token: String,
+    #[serde(default, rename = "newPassword")]
+    new_password: String,
+}
+
+#[derive(Deserialize)]
+struct ChangeBody {
+    #[serde(default, rename = "currentPassword")]
+    current_password: String,
+    #[serde(default, rename = "newPassword")]
+    new_password: String,
+}
+
+// TokenHash says which session made the request. require_login adds it too.
+#[derive(Clone)]
+struct TokenHash(String);
+
+// in signup
+check_new_password("password", &body.password)?;
+```
+
+3. `change` keeps the session that made the request, so `require_login` passes its token hash on too:
+
+```rust
+// src/app.rs: in require_login, the query now borrows token_hash
+.bind(&token_hash)
+.fetch_optional
+
+// and both values go into the request
+request.extensions_mut().insert(UserId(user_id));
+request.extensions_mut().insert(TokenHash(token_hash));
+```
+
+4. Transactions need no helper: `pool.begin()` starts one and `commit()` keeps it. A transaction that is dropped without `commit`, for example by an early `return` or `?`, is rolled back.
 
 </Only>
 
@@ -568,6 +673,147 @@ In `newApp`, add the three routes below `POST /login`:
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app.rs: add above list_notes
+async fn forgot_password(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    let body: ForgotBody = read_body(body)?;
+    let email = clean_email(&body.email)?;
+
+    let found: Option<i32> = sqlx::query_scalar("select id from users where email = $1")
+        .bind(&email)
+        .fetch_optional(&state.pool)
+        .await?;
+    if let Some(id) = found {
+        let token = hex::encode(rand::random::<[u8; 32]>());
+        let mut tx = state.pool.begin().await?;
+        // only the newest link works
+        sqlx::query("delete from password_resets where user_id = $1 and used_at is null")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "insert into password_resets (user_id, token_hash, expires_at) values ($1, $2, now() + interval '30 minutes')",
+        )
+        .bind(id)
+        .bind(hash_token(&token))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        send_reset_email(&state.config.port, &email, &token);
+    }
+    let message = "If that email has an account, a reset link is on its way.";
+    Ok((StatusCode::ACCEPTED, Json(json!({ "message": message }))))
+}
+
+async fn reset_password(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<StatusCode, AppError> {
+    let body: ResetBody = read_body(body)?;
+    check_length("token", &body.token, 1, 200)?;
+    check_new_password("newPassword", &body.new_password)?;
+    let password_hash = hash_password(body.new_password).await?;
+
+    // Returning early drops tx, and a dropped transaction is rolled back.
+    let mut tx = state.pool.begin().await?;
+    let found: Option<i32> = sqlx::query_scalar(
+        "update password_resets set used_at = now()
+         where token_hash = $1 and used_at is null and expires_at > now()
+         returning user_id",
+    )
+    .bind(hash_token(&body.token))
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(id) = found else {
+        return Err(bad_request("This reset link is not valid or has expired"));
+    };
+    sqlx::query("update users set password_hash = $1 where id = $2")
+        .bind(password_hash)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "update password_resets set used_at = now() where user_id = $1 and used_at is null",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("delete from sessions where user_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn change_password(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    Extension(TokenHash(token_hash)): Extension<TokenHash>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<StatusCode, AppError> {
+    let body: ChangeBody = read_body(body)?;
+    check_length("currentPassword", &body.current_password, 1, 200)?;
+    check_new_password("newPassword", &body.new_password)?;
+
+    let old_hash: String = sqlx::query_scalar("select password_hash from users where id = $1")
+        .bind(user_id)
+        .fetch_one(&state.pool)
+        .await?;
+    if !verify_password(body.current_password, old_hash).await? {
+        let message = "Current password is wrong";
+        return Err(AppError::new(StatusCode::FORBIDDEN, message));
+    }
+    let password_hash = hash_password(body.new_password).await?;
+
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("update users set password_hash = $1 where id = $2")
+        .bind(password_hash)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    // a pending reset link must not outlive the change
+    sqlx::query(
+        "update password_resets set used_at = now() where user_id = $1 and used_at is null",
+    )
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+    // sign out every other device, and keep this one
+    sqlx::query("delete from sessions where user_id = $1 and token_hash <> $2")
+        .bind(user_id)
+        .bind(token_hash)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+```
+
+In `new_app`, add this above `Router::new()`:
+
+```rust
+// src/app.rs
+let change = post(change_password)
+    .route_layer(middleware::from_fn_with_state(state.clone(), require_login));
+```
+
+And add the three routes below the `"/login"` line:
+
+```rust
+// src/app.rs
+.route("/password/forgot", post(forgot_password))
+.route("/password/reset", post(reset_password))
+.route("/password/change", change)
+```
+
+</Code>
+
 ## What the code does
 
 <Only node>
@@ -595,6 +841,12 @@ In `newApp`, add the three routes below `POST /login`:
 1. **`forgot`** makes a token only when the email has an account, stores its hash in a transaction that first removes older unused ones, and mails it after the commit. Both cases answer `202` with the same text.
 2. **`reset`** finds, checks and marks the token in one `update ... returning`, so two requests cannot both use it. `pgx.BeginFunc` rolls back the whole function if it returns an error.
 3. **`change`** sits behind `requireLogin`, checks the current password (`403` when wrong), and deletes every session except the one whose token hash made this request. All errors end up in `writeError`.
+
+</Only>
+
+<Only rust>
+
+`forgot` and `reset` change their rows inside a transaction, and `reset` finds, checks and marks the token in one `update ... returning`. `change` takes `TokenHash` from the request, so it deletes every session except its own.
 
 </Only>
 
@@ -673,7 +925,40 @@ func cleanTables(t *testing.T) {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app_test.rs: these two use lines change
+use crate::app::{AppState, MAILED, new_app};
+use crate::config::Settings;
+
+// the whole of clean_tables
+// clean_tables empties every table, so each test starts clean.
+async fn clean_tables() -> PgPool {
+    let pool = test_pool();
+    sqlx::query("truncate users, notes, sessions, password_resets restart identity cascade")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool
+}
+
+// and in call, the app now needs the settings too
+    let app = new_app(AppState {
+        pool: pool.clone(),
+        config: Settings::default(),
+    });
+```
+
+</Code>
+
 And a test of the whole flow. The fake mailer prints the link, so the test reads what was printed to find the token, like a person reading their mail:
+
+<Only rust>
+
+A Rust test cannot read back its own `println!`, so in a test build `send_reset_email` also keeps each line in `MAILED`. The test reads it from there.
+
+</Only>
 
 <Code node>
 
@@ -817,6 +1102,49 @@ func TestResetWorksOnceSignsOutOldSessionsAndAnswersTheSameForUnknownEmails(t *t
 	if login.Code != 200 {
 		t.Errorf("login: %d %s", login.Code, login.Body)
 	}
+}
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app_test.rs: add at the end
+// mailed takes the fake mailer lines written since the last call.
+fn mailed() -> Vec<String> {
+    std::mem::take(&mut *MAILED.lock().unwrap())
+}
+
+#[tokio::test]
+async fn reset_works_once_signs_out_old_sessions_and_answers_the_same_for_unknown_emails() {
+    let pool = clean_tables().await;
+    let old_token = sign_up_and_log_in(&pool, "asha@example.com").await;
+    mailed();
+
+    let body = r#"{"email":"nobody@example.com"}"#;
+    let unknown = call(&pool, "POST", "/password/forgot", "", body).await;
+    assert_eq!(unknown.status().as_u16(), 202);
+    assert!(mailed().is_empty());
+
+    let body = r#"{"email":"asha@example.com"}"#;
+    let known = call(&pool, "POST", "/password/forgot", "", body).await;
+    check(&known, 202, unknown.body());
+    let lines = mailed();
+    assert_eq!(lines.len(), 1);
+    let (_, reset_token) = lines[0].split_once("token=").unwrap();
+
+    let body = format!(r#"{{"token":"{reset_token}","newPassword":"a brand new password"}}"#);
+    let first = call(&pool, "POST", "/password/reset", "", &body).await;
+    assert_eq!(first.status().as_u16(), 204);
+    let second = call(&pool, "POST", "/password/reset", "", &body).await;
+    assert_eq!(second.status().as_u16(), 400);
+
+    let old = call(&pool, "GET", "/notes", &old_token, "").await;
+    assert_eq!(old.status().as_u16(), 401);
+    let body = r#"{"email":"asha@example.com","password":"a brand new password"}"#;
+    let login = call(&pool, "POST", "/login", "", body).await;
+    assert_eq!(login.status().as_u16(), 200);
 }
 ```
 

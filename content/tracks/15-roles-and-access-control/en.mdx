@@ -69,6 +69,12 @@ In Go, run it with `go run ./run-sql 003_add_role.sql`.
 
 </Only>
 
+<Only rust>
+
+In Rust, run it with `cargo run --bin run-sql -- 003_add_role.sql`.
+
+</Only>
+
 Also run it on your **test database**, or the role tests later in this lesson will fail with `column "role" does not exist`. Open the SQL Editor of your `notes-test` project (T12), paste the contents of `003_add_role.sql`, and run it. Node learners can instead run `npx tsx --env-file=.env.test run-sql.ts 003_add_role.sql`.
 
 The signup route does not change. Its `insert` never mentions `role`, so every new user gets the default. This is also why a client cannot make itself an admin: the signup code reads only `email`, `password` and `name`, and ignores any other key in the body.
@@ -156,6 +162,31 @@ func requireRole(role string) func(http.Handler) http.Handler {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app.rs: add above signup
+// require_role goes inside require_login, which tells it who is asking.
+async fn require_role(
+    State((state, role)): State<(AppState, &'static str)>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    request: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    let found: Option<String> = sqlx::query_scalar("select role from users where id = $1")
+        .bind(user_id)
+        .fetch_optional(&state.pool)
+        .await?;
+    if found.as_deref() != Some(role) {
+        let message = "You are not allowed to do this";
+        return Err(AppError::new(StatusCode::FORBIDDEN, message));
+    }
+    Ok(next.run(request).await)
+}
+```
+
+</Code>
+
 <Only node>
 
 `requireRole("admin")` is a function that **makes** a middleware. You call it once when you write the route, and it returns the `(req, res, next)` function that Express will run, with the wanted role remembered inside. It relies on `res.locals.userId`, so `requireLogin` must come before it. `result.rows[0]?.role` uses `?.`, which gives `undefined` instead of an error when there is no row. Anything other than the wanted role throws the `403`, and the route never runs.
@@ -171,6 +202,12 @@ func requireRole(role string) func(http.Handler) http.Handler {
 <Only go>
 
 `requireRole("admin")` **makes** a wrapper, and `requireLogin` must be outside it, because `userID` needs a signed-in user. No row or another role gives the `403`.
+
+</Only>
+
+<Only rust>
+
+`require_role` is a middleware that gets the role it needs through its state. It must run after `require_login`, which puts `UserId` into the request, and no row or another role gives the `403`.
 
 </Only>
 
@@ -238,6 +275,42 @@ mux.Handle("GET /admin/users", requireLogin(requireRole("admin")(route(adminUser
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app.rs: add near your other types and handlers
+#[derive(Serialize, sqlx::FromRow)]
+struct AdminUser {
+    id: i32,
+    email: String,
+    name: String,
+    role: String,
+}
+
+async fn admin_users(State(state): State<AppState>) -> Result<Json<Vec<AdminUser>>, AppError> {
+    let users = sqlx::query_as("select id, email, name, role from users order by id")
+        .fetch_all(&state.pool)
+        .await?;
+    Ok(Json(users))
+}
+```
+
+```rust
+// src/app.rs: in new_app, add above Router::new()
+// route_layer on one route: the last layer added runs first, so login comes last
+let admin_list = get(admin_users)
+    .route_layer(middleware::from_fn_with_state(
+        (state.clone(), "admin"),
+        require_role,
+    ))
+    .route_layer(middleware::from_fn_with_state(state.clone(), require_login));
+
+// and add this line below the "/login" route
+.route("/admin/users", admin_list)
+```
+
+</Code>
+
 <Only node>
 
 `app.get` accepts several functions after the path, and runs them in order: `requireLogin`, then `requireRole("admin")`, then your route. If one throws, the ones after it never run. T11 used `app.use("/notes", requireLogin)` to guard a whole group of paths. Here the guards are listed on the route itself, which is clearer for a single admin route.
@@ -253,6 +326,12 @@ The route lists `Depends(require_role("admin"))` as the one thing it needs. Its 
 <Only go>
 
 The route is wrapped in `requireLogin`, then `requireRole("admin")`, which run in that order. The `json` tags of `adminUser` give the four keys.
+
+</Only>
+
+<Only rust>
+
+The route is wrapped in `require_role`, then `require_login`, and the layer added last runs first. `AdminUser` has exactly four fields, so those are the four JSON keys.
 
 </Only>
 
@@ -359,6 +438,46 @@ func TestAdminUsersListsUsersWithoutPasswordHashes(t *testing.T) {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app_test.rs: add at the end
+#[tokio::test]
+async fn admin_users_answers_401_without_a_token() {
+    let pool = clean_tables().await;
+    let response = call(&pool, "GET", "/admin/users", "", "").await;
+    check(&response, 401, r#"{"error":"Missing or invalid token"}"#);
+}
+
+#[tokio::test]
+async fn admin_users_answers_403_for_a_normal_user() {
+    let pool = clean_tables().await;
+    let token = sign_up_and_log_in(&pool, "ben@example.com").await;
+    let response = call(&pool, "GET", "/admin/users", &token, "").await;
+    check(
+        &response,
+        403,
+        r#"{"error":"You are not allowed to do this"}"#,
+    );
+}
+
+#[tokio::test]
+async fn admin_users_lists_users_without_password_hashes() {
+    let pool = clean_tables().await;
+    let token = sign_up_and_log_in(&pool, "asha@example.com").await;
+    sqlx::query("update users set role = 'admin' where email = $1")
+        .bind("asha@example.com")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let response = call(&pool, "GET", "/admin/users", &token, "").await;
+    let expected = r#"[{"id":1,"email":"asha@example.com","name":"Test","role":"admin"}]"#;
+    check(&response, 200, expected);
+}
+```
+
+</Code>
+
 ## What a role system does not give you
 
 Two roles are enough for this course. Real systems grow past them: many roles, permissions per feature, or "an editor can change this project but not delete it". The lesson stays the same: decide what each role may do, write the check **once**, read the role from your own database, and put the check in front of every route that needs it. The common mistake is the opposite: a guard on the web page but none on the API. Anyone can call your API directly, so the API must check.
@@ -374,5 +493,11 @@ Two roles are enough for this course. Real systems grow past them: many roles, p
 <Only go>
 
 In Go, exercise 3 wraps the new route in `requireLogin(requireRole("admin")(...))`.
+
+</Only>
+
+<Only rust>
+
+In Rust, exercise 3 builds the new route the same way as `admin_list`, with both `route_layer` calls.
 
 </Only>

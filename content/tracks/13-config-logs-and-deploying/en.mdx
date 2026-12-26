@@ -149,6 +149,56 @@ func loadConfig() settings {
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo add tracing@0.1 tracing-subscriber@0.3
+```
+
+```rust
+// src/config.rs
+pub struct Settings {
+    pub port: String,
+    pub database_url: String,
+}
+
+fn required(name: &str) -> String {
+    match std::env::var(name) {
+        Ok(value) if !value.is_empty() => value,
+        _ => {
+            eprintln!(
+                "{name} is not set. Put it in your .env file, or in your host's environment settings."
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+fn read_port() -> String {
+    let Ok(value) = std::env::var("PORT") else {
+        return "3000".to_string();
+    };
+    match value.parse::<u16>() {
+        Ok(port) if port >= 1 => value,
+        _ => {
+            eprintln!("PORT must be a whole number from 1 to 65535");
+            std::process::exit(1);
+        }
+    }
+}
+
+// load_config reads every setting once. Only main calls it.
+pub fn load_config() -> Settings {
+    dotenvy::dotenv().ok(); // copies .env into the environment, if the file is there
+    Settings {
+        port: read_port(),
+        database_url: required("DATABASE_URL"),
+    }
+}
+```
+
+</Code>
+
 <Only node>
 
 Use it in `app.ts`. Delete the block that reads `DATABASE_URL` and checks it, and the old `export const pool = ...` line below it, and put this in their place. Add the `import` line with the other imports at the top:
@@ -213,6 +263,42 @@ func main() {
 	}
 	fmt.Println("Server listening on port " + config.port)
 	log.Fatal(http.ListenAndServe(":"+config.port, newApp()))
+}
+```
+
+</Only>
+
+<Only rust>
+
+In Rust, `load_config` replaces the start-up checks in `main.rs`, and `app.rs` stays as it is. `tracing_subscriber::fmt::init()` shows `tracing` lines in the terminal, including a harmless warning that `sqlx` ignores `channel_binding` in a Neon URL, and `main.rs` becomes:
+
+```rust
+// src/main.rs
+mod app;
+#[cfg(test)]
+mod app_test;
+mod config;
+#[cfg(test)]
+mod setup_test;
+
+use app::{AppState, new_app, open_pool};
+use config::load_config;
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt::init(); // prints tracing::error! and warnings in the terminal
+    let config = load_config();
+    let pool =
+        open_pool(&config.database_url).expect("DATABASE_URL is not a valid connection string");
+
+    let port = config.port;
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .expect("could not listen on the port");
+    println!("Server listening on port {port}");
+    axum::serve(listener, new_app(AppState { pool }))
+        .await
+        .expect("the server stopped");
 }
 ```
 
@@ -304,6 +390,42 @@ return logRequests(mux)
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app.rs: the time line at the top becomes
+use std::time::{Duration, Instant};
+
+// add this above open_pool
+// One line per request. It never reads the body, the headers or the query string.
+async fn log_requests(request: Request, next: Next) -> Response {
+    let start = Instant::now();
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let response = next.run(request).await;
+    let ms = start.elapsed().as_millis();
+    println!("{method} {path} {} {ms}ms", response.status().as_u16());
+    response
+}
+```
+
+```rust
+// src/app.rs: in new_app, add the line below CatchPanicLayer
+        .layer(CatchPanicLayer::custom(handle_panic))
+        // the last layer added runs first, so this one sees every answer
+        .layer(middleware::from_fn(log_requests))
+```
+
+```rust
+// src/app.rs: errors now go through tracing. In From<E>, replace eprintln!
+tracing::error!("{error}");
+
+// and make this the first line of handle_panic
+tracing::error!("a handler panicked");
+```
+
+</Code>
+
 <Only node>
 
 This is a **middleware**, like the `requireLogin` guard from T11, but it runs for every request because it is registered with `app.use` and no path. It notes the start time, then calls `next()` so Express goes on to the route. The answer is not ready yet, so the line cannot be printed now. `res.on("finish", ...)` asks Express to run a function once the answer has been sent. Only then is the status code and the total time known. `req.originalUrl` is the full address the client asked for, and `.split("?")[0]` cuts off the query string, so the line has the whole path and nothing secret. (`req.path` looks similar, but inside a router mounted with `app.use("/notes", ...)`, which Section 6 uses, it shows only the part after `/notes`.)
@@ -322,6 +444,12 @@ This is a **middleware**: a function that wraps every request. `@app.middleware(
 
 </Only>
 
+<Only rust>
+
+`log_requests` is a middleware for every request: it notes the method, the path and the start time, runs `next`, then prints the line. `uri().path()` leaves out the query string.
+
+</Only>
+
 Start the server and call a few routes with `curl`. For every request, one line appears in the terminal where the server runs.
 
 ## What never goes in a log
@@ -336,6 +464,12 @@ Logs are copied into dashboards, shared in chat when someone asks for help, and 
 <Only go>
 
 In Go, the classic mistake is `log.Println(body)`.
+
+</Only>
+
+<Only rust>
+
+In Rust, the classic mistake is `println!("{body:?}")` before `read_body`, while `body` is still the raw JSON.
 
 </Only>
 
@@ -383,6 +517,12 @@ These are the packages you installed with `pip install` in T3 to T10. It does no
 
 </Only>
 
+<Only rust>
+
+**1. Your dependencies.** `Cargo.toml` lists your crates and `Cargo.lock` pins their exact versions. Commit both files.
+
+</Only>
+
 **2. A `.gitignore`** so secrets and clutter never reach Git. Check that it contains these lines:
 
 <Code node>
@@ -412,6 +552,16 @@ __pycache__/
 .env
 .env.test
 /app
+```
+
+</Code>
+
+<Code rust>
+
+```text
+.env
+.env.test
+/target
 ```
 
 </Code>
@@ -486,6 +636,17 @@ Instance Type:   Free
 
 </Code>
 
+<Code rust>
+
+```text
+Language:        Rust
+Build Command:   cargo build --release
+Start Command:   cargo run --release
+Instance Type:   Free
+```
+
+</Code>
+
 4. Under **Environment Variables**, add `DATABASE_URL` and paste the connection string of your **real** Neon database, the one in your `.env`. Not the test database. This is how the secret reaches the server without being in your code: Render keeps it in its own settings and hands it to your program as an environment variable.
 5. Choose **Deploy**. Render downloads your code, runs the build command, then the start command. Watch the **Logs** tab: you will see your own `Server listening on port ...` line and one line for each request.
 
@@ -504,6 +665,12 @@ If the build complains about the Python version, run `python --version` on your 
 <Only go>
 
 Render builds with the latest stable Go, so there is no version setting to add.
+
+</Only>
+
+<Only rust>
+
+Render uses the latest stable Rust. The first build compiles every crate, so it takes several minutes.
 
 </Only>
 
@@ -662,11 +829,70 @@ notes.Handle("DELETE /notes/{id}", route(deleteNote))
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app.rs: add these two functions above not_found
+async fn update_note(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    Path(id): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Note>, AppError> {
+    let id = parse_id(&id)?;
+    let text = read_note_text(body)?;
+    let note = sqlx::query_as(
+        "update notes set text = $1 where id = $2 and user_id = $3 returning id, text",
+    )
+    .bind(text)
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let not_there = || AppError::new(StatusCode::NOT_FOUND, "Note not found");
+    note.map(Json).ok_or_else(not_there)
+}
+
+async fn delete_note(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    let id = parse_id(&id)?;
+    let deleted: Option<i32> =
+        sqlx::query_scalar("delete from notes where id = $1 and user_id = $2 returning id")
+            .bind(id)
+            .bind(user_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    if deleted.is_none() {
+        return Err(AppError::new(StatusCode::NOT_FOUND, "Note not found"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+```
+
+```rust
+// src/app.rs: in new_app, the "/notes/{id}" route becomes
+        .route(
+            "/notes/{id}",
+            get(read_note).patch(update_note).delete(delete_note),
+        )
+```
+
+</Code>
+
 Both routes sit behind the same guard as the other notes routes, so an unsigned request gets `401` before anything else happens. In Python that guard is `Depends(current_user_id)` in each route's parameters, so keep it in both. Write a test for each route (see Try it, item 5) and run all your tests.
 
 <Only go>
 
 In Go, both routes go in the `notes` router, so `requireLogin` covers them.
+
+</Only>
+
+<Only rust>
+
+In Rust, both routes join the `notes` router above `route_layer`, so `require_login` covers them.
 
 </Only>
 
