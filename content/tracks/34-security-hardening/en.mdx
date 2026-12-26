@@ -421,7 +421,7 @@ In `new_app`, add these two lines just above the `allow_front_end` line:
 .layer(map_response(json_too_large))
 ```
 
-A `DefaultBodyLimit` on one route wins over this one, so your T22 upload route needs its own: `post(upload_attachment).layer(DefaultBodyLimit::max(3 * 1024 * 1024))`.
+A `DefaultBodyLimit` on one route wins over this one, so your T22 upload route keeps its own, higher limit.
 
 </Code>
 
