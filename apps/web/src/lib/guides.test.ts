@@ -2,7 +2,6 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { Track } from "@backstack/shared";
 import { findGuideProblems, getGuide, guideTrack, listGuides, listGuidesOrEmpty } from "./guides";
 import { mdxOptions, trackMdxOptions } from "./mdx";
 
@@ -36,7 +35,7 @@ describe("guideTrack", () => {
     expect(guideTrack("python")).toBe("python");
     expect(guideTrack(null)).toBe("node");
     expect(guideTrack("unavailable")).toBe("node");
-    expect(guideTrack("rust" as Track)).toBe("node");
+    expect(guideTrack("rust")).toBe("rust");
   });
 });
 
