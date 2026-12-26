@@ -51,6 +51,21 @@ go get github.com/alexedwards/argon2id@v1.0.0 golang.org/x/crypto@v0.62.0
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo new auth-demo
+cd auth-demo
+cargo add axum@0.8 serde_json@1.0 dotenvy@0.15 argon2@0.6
+cargo add serde@1.0 --features derive
+cargo add tokio@1.55 --features macros,rt-multi-thread,net
+cargo add sqlx@0.9 --no-default-features --features runtime-tokio,tls-rustls,postgres,derive
+# for the Sessions and Roles guides
+cargo add rand@0.10 hex@0.4 sha2@0.11 subtle@2.6
+```
+
+</Code>
+
 Use a practice database (a new Neon project or branch), not the one behind an API you deployed.
 
 Make a file named `.env` with the address of your Postgres database, and keep it out of Git:
@@ -75,6 +90,12 @@ create table if not exists users (
 ## 3. Sign-up and sign-in
 
 The library picks the argon2 settings and adds a random salt. Its `verify` compares in constant time. When you compare a secret yourself, use `timingSafeEqual` (Node), `hmac.compare_digest` (Python) or `subtle.ConstantTimeCompare` (Go), not `==`.
+
+<Only rust>
+
+In Rust, use `ct_eq` from the `subtle` crate, as [Sessions](/guides/sessions) does.
+
+</Only>
 
 An unknown email is checked against a dummy hash, so it takes about as long to answer as a wrong password.
 
@@ -411,6 +432,221 @@ func main() {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/main.rs
+use std::sync::Arc;
+
+use argon2::Argon2;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+
+#[derive(Clone)]
+struct AppState {
+    pool: PgPool,
+    // Checked when no account has the email, so both cases do the same work.
+    dummy_hash: Arc<str>,
+}
+
+#[derive(Deserialize)]
+struct Credentials {
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct User {
+    id: i32,
+    email: String,
+}
+
+struct AppError {
+    status: StatusCode,
+    message: String,
+}
+
+impl AppError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        AppError {
+            status,
+            message: message.into(),
+        }
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+// Any other error is a 500. The details stay in your log.
+impl<E: std::error::Error> From<E> for AppError {
+    fn from(error: E) -> Self {
+        eprintln!("{error}");
+        AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+    }
+}
+
+fn invalid_body() -> AppError {
+    AppError::new(StatusCode::BAD_REQUEST, "Invalid request body")
+}
+
+fn looks_like_email(email: &str) -> bool {
+    let Some((user, domain)) = email.split_once('@') else {
+        return false;
+    };
+    !user.is_empty()
+        && !domain.contains('@')
+        && !email.contains(char::is_whitespace)
+        && domain
+            .match_indices('.')
+            .any(|(i, _)| i > 0 && i < domain.len() - 1)
+}
+
+// read_body accepts a JSON object only, and tidies the email.
+// Its error never repeats what was sent.
+fn read_body(body: Result<Json<Value>, JsonRejection>) -> Result<Credentials, AppError> {
+    let Ok(Json(Value::Object(mut fields))) = body else {
+        return Err(invalid_body());
+    };
+    fields.retain(|_, value| !value.is_null());
+    let mut body: Credentials =
+        serde_json::from_value(Value::Object(fields)).map_err(|_| invalid_body())?;
+    body.email = body.email.trim().to_lowercase();
+    body.name = body.name.trim().to_string();
+    if body.email.len() > 254 || !looks_like_email(&body.email) {
+        return Err(invalid_body());
+    }
+    Ok(body)
+}
+
+fn between(value: &str, min: usize, max: usize) -> bool {
+    (min..=max).contains(&value.chars().count())
+}
+
+// Hashing is slow on purpose, so it runs on a thread where waiting is fine.
+async fn hash_password(password: String) -> Result<String, AppError> {
+    let hash = tokio::task::spawn_blocking(move || {
+        Argon2::default()
+            .hash_password(password.as_bytes())
+            .map(|hash| hash.to_string())
+    })
+    .await??;
+    Ok(hash)
+}
+
+async fn verify_password(password: String, stored: String) -> Result<bool, AppError> {
+    let matches = tokio::task::spawn_blocking(move || {
+        PasswordHash::new(&stored).map(|hash| {
+            Argon2::default()
+                .verify_password(password.as_bytes(), &hash)
+                .is_ok()
+        })
+    })
+    .await??;
+    Ok(matches)
+}
+
+async fn signup(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<(StatusCode, Json<User>), AppError> {
+    let body = read_body(body)?;
+    if !between(&body.password, 8, 200) || !between(&body.name, 1, 100) {
+        return Err(invalid_body());
+    }
+    let password_hash = hash_password(body.password).await?;
+
+    let inserted = sqlx::query_as(
+        "insert into users (email, password_hash, name) values ($1, $2, $3) returning id, email",
+    )
+    .bind(body.email)
+    .bind(password_hash)
+    .bind(body.name)
+    .fetch_one(&state.pool)
+    .await;
+    match inserted {
+        Ok(user) => Ok((StatusCode::CREATED, Json(user))),
+        Err(sqlx::Error::Database(error)) if error.is_unique_violation() => Err(AppError::new(
+            StatusCode::CONFLICT,
+            "An account with this email already exists",
+        )),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn login(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<User>, AppError> {
+    let body = read_body(body)?;
+    if !between(&body.password, 1, 200) {
+        return Err(invalid_body());
+    }
+    let row: Option<(i32, String, String)> =
+        sqlx::query_as("select id, email, password_hash from users where email = $1")
+            .bind(body.email)
+            .fetch_optional(&state.pool)
+            .await?;
+    let (found, stored) = match row {
+        Some((id, email, hash)) => (Some(User { id, email }), hash),
+        None => (None, state.dummy_hash.to_string()),
+    };
+    let matches = verify_password(body.password, stored).await?;
+    match found {
+        Some(user) if matches => Ok(Json(user)),
+        _ => Err(AppError::new(
+            StatusCode::UNAUTHORIZED,
+            "Wrong email or password",
+        )),
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    dotenvy::dotenv().ok(); // copies .env into the environment, if the file is there
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL is not set");
+    let pool = PgPool::connect_lazy(&database_url).expect("DATABASE_URL is not valid");
+    let dummy_hash = hash_password("no account has this password".to_string())
+        .await
+        .unwrap_or_else(|_| panic!("could not make a password hash"));
+
+    let app = Router::new()
+        .route("/signup", post(signup))
+        .route("/login", post(login))
+        .layer(DefaultBodyLimit::max(100_000))
+        .with_state(AppState {
+            pool,
+            dummy_hash: dummy_hash.into(),
+        });
+
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .expect("could not listen on the port");
+    println!("Server listening on port {port}");
+    axum::serve(listener, app)
+        .await
+        .expect("the server stopped");
+}
+```
+
+</Code>
+
 ## 4. Run it
 
 <Code node>
@@ -433,6 +669,14 @@ python main.py
 
 ```bash
 go run .
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo run
 ```
 
 </Code>
