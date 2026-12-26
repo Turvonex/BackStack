@@ -56,6 +56,18 @@ go get github.com/coder/websocket@v1.8.17
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo add axum@0.8 --features ws
+cargo add tokio@1.55 --features sync,time
+cargo add tungstenite@0.29
+```
+
+`tungstenite` is the library under Axum's WebSockets; you use it for the test client below.
+
+</Code>
+
 ### 2. Keep each user's open sockets
 
 The server keeps a map from user id to that user's open sockets (one per tab or phone). A socket is added when it connects with a valid token and removed when it closes.
@@ -265,6 +277,125 @@ func (s *statusRecorder) Unwrap() http.ResponseWriter {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app.rs: add these to the imports, skipping any you already have
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
+
+use axum::extract::Query;
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use tokio::sync::mpsc;
+```
+
+```rust
+// src/app.rs: near the other helpers
+// Each user's open sockets. A socket is known by the channel that feeds it.
+// Requests run at the same time, so a lock guards the map.
+static SOCKETS: Mutex<BTreeMap<i32, Vec<mpsc::Sender<Message>>>> = Mutex::new(BTreeMap::new());
+
+#[derive(Serialize)]
+struct NoteMessage<T> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    note: T,
+}
+
+async fn user_id_for_token(state: &AppState, token: &str) -> Result<Option<i32>, sqlx::Error> {
+    sqlx::query_scalar("select user_id from sessions where token_hash = $1 and expires_at > now()")
+        .bind(hash_token(token))
+        .fetch_optional(&state.pool)
+        .await
+}
+
+async fn notes_socket(
+    upgrade: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let token = query.get("token").cloned().unwrap_or_default();
+    upgrade.on_upgrade(move |socket| serve_socket(socket, state, token))
+}
+
+async fn serve_socket(mut socket: WebSocket, state: AppState, token: String) {
+    let user_id = match user_id_for_token(&state, &token).await {
+        Ok(Some(id)) => id,
+        Ok(None) => return refuse(socket, 4401, "Missing or invalid token").await,
+        Err(error) => {
+            tracing::error!("{error}");
+            return refuse(socket, 1011, "Internal Server Error").await;
+        }
+    };
+
+    let (sender, mut messages) = mpsc::channel(32);
+    SOCKETS
+        .lock()
+        .unwrap()
+        .entry(user_id)
+        .or_default()
+        .push(sender.clone());
+    loop {
+        tokio::select! {
+            Some(message) = messages.recv() => {
+                if !send(&mut socket, message).await {
+                    break;
+                }
+            }
+            // reading is how the server notices that the client has gone
+            received = socket.recv() => {
+                if !matches!(received, Some(Ok(_))) {
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(open) = SOCKETS.lock().unwrap().get_mut(&user_id) {
+        open.retain(|other| !other.same_channel(&sender));
+    }
+}
+
+// send gives up after 5 seconds, so one stuck client can't hold its task forever.
+async fn send(socket: &mut WebSocket, message: Message) -> bool {
+    let sent = tokio::time::timeout(Duration::from_secs(5), socket.send(message)).await;
+    matches!(sent, Ok(Ok(())))
+}
+
+async fn refuse(mut socket: WebSocket, code: u16, reason: &'static str) {
+    let frame = CloseFrame {
+        code,
+        reason: reason.into(),
+    };
+    if send(&mut socket, Message::Close(Some(frame))).await {
+        // wait a moment for the client to answer the close
+        let answer = async { while let Some(Ok(_)) = socket.recv().await {} };
+        let _ = tokio::time::timeout(Duration::from_secs(5), answer).await;
+    }
+}
+
+fn notify(user_id: i32, message: &impl Serialize) {
+    let Ok(data) = serde_json::to_string(message) else {
+        return;
+    };
+    if let Some(open) = SOCKETS.lock().unwrap().get(&user_id) {
+        for sender in open {
+            // a socket too far behind misses this one, so the request never waits
+            let _ = sender.try_send(Message::text(data.clone()));
+        }
+    }
+}
+```
+
+In `new_app`, add the route next to `/health`. It runs on the same port as the rest:
+
+```rust
+.route("/ws", get(notes_socket))
+```
+
+`on_upgrade` runs `serve_socket` in a task of its own, and `select!` waits for whichever comes first: a message to send or one from the client.
+
+</Code>
+
 Close code `4401` is a code of your own (4000–4999 are free for apps), meaning "not signed in".
 
 ### 3. Send a message when a note is created
@@ -295,6 +426,22 @@ In the T31 `createNote`, right before `writeJSON(w, http.StatusCreated, shown)`,
 
 ```go
 notify(owner, noteMessage{"note.created", shown})
+```
+
+</Code>
+
+<Code rust>
+
+In the T31 `create_note`, right after `tx.commit().await?;` and before the final `Ok(...)`, add:
+
+```rust
+notify(
+    user_id,
+    &NoteMessage {
+        kind: "note.created",
+        note: &shown,
+    },
+);
 ```
 
 </Code>
@@ -359,6 +506,45 @@ func main() {
 
 ```bash
 go run ./wscat "ws://localhost:3000/ws?token=PASTE_TOKEN_HERE"
+```
+
+</Only>
+
+<Only rust>
+
+Write a tiny client once, in `src/bin/wscat.rs`:
+
+```rust
+// src/bin/wscat.rs
+use tungstenite::{Message, connect};
+
+fn main() {
+    let url = std::env::args()
+        .nth(1)
+        .expect("Usage: cargo run --bin wscat -- <url>");
+    let (mut socket, _) = connect(url).expect("could not connect");
+    println!("Connected");
+    loop {
+        match socket.read() {
+            Ok(Message::Text(text)) => println!("< {text}"),
+            Ok(Message::Close(frame)) => {
+                let code = frame.map_or(1005, |frame| u16::from(frame.code));
+                println!("Closed with code {code}");
+                let _ = socket.flush(); // sends our side of the close
+                return;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                println!("Connection lost: {error}");
+                return;
+            }
+        }
+    }
+}
+```
+
+```bash
+cargo run --bin wscat -- "ws://localhost:3000/ws?token=PASTE_TOKEN_HERE"
 ```
 
 </Only>
