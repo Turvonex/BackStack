@@ -526,6 +526,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -591,26 +592,31 @@ fn bad_request(message: &str) -> AppError {
     AppError::new(StatusCode::BAD_REQUEST, message)
 }
 
-// read_body turns axum's reasons for refusing a body into our error answers.
-fn read_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, AppError> {
-    match body {
-        Ok(Json(value)) => Ok(value),
-        // Valid JSON, wrong types: the text names the field.
-        Err(JsonRejection::JsonDataError(error)) => {
-            let text = error.body_text();
-            let text = text
-                .strip_prefix("Failed to deserialize the JSON body into the target type: ")
-                .unwrap_or(&text);
-            let text = text
-                .rsplit_once(" at line ")
-                .map_or(text, |(start, _)| start);
-            Err(bad_request(text))
-        }
+// read_body reads a JSON object into T. Its errors name a field, never a value.
+fn read_body<T: DeserializeOwned>(body: Result<Json<Value>, JsonRejection>) -> Result<T, AppError> {
+    let mut fields = match body {
+        Ok(Json(Value::Object(fields))) => fields,
         Err(JsonRejection::MissingJsonContentType(_)) => {
-            Err(bad_request("Content-Type must be application/json"))
+            return Err(bad_request("Content-Type must be application/json"));
         }
-        Err(_) => Err(bad_request("Request body is not valid JSON")),
-    }
+        _ => return Err(bad_request("Request body is not valid JSON")),
+    };
+    // A null field counts as a missing one.
+    fields.retain(|_, value| !value.is_null());
+
+    let body = Value::Object(fields);
+    serde_path_to_error::deserialize(&body).map_err(|error| {
+        let field = error.path().to_string();
+        let kind = match body.get(&field) {
+            Some(Value::Number(_)) => "number",
+            Some(Value::Bool(_)) => "bool",
+            Some(Value::String(_)) => "string",
+            Some(Value::Array(_)) => "array",
+            Some(Value::Object(_)) => "object",
+            _ => return bad_request("Request body is not valid JSON"),
+        };
+        bad_request(&format!("{field}: wrong type, got {kind}"))
+    })
 }
 
 async fn health() -> Json<Value> {
@@ -650,9 +656,9 @@ fn check_length(field: &str, value: &str, min: usize, max: usize) -> Result<(), 
 
 async fn signup(
     State(state): State<AppState>,
-    body: Result<Json<Signup>, JsonRejection>,
+    body: Result<Json<Value>, JsonRejection>,
 ) -> Result<(StatusCode, Json<User>), AppError> {
-    let body = read_body(body)?;
+    let body: Signup = read_body(body)?;
     let email = clean_email(&body.email)?;
     check_length("password", &body.password, 8, 200)?;
     let name = body.name.trim();
