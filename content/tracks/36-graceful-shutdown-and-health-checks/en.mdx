@@ -107,7 +107,7 @@ mux.Handle("GET /ready", route(ready))
 async fn ready(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
     let check = async {
         sqlx::query("select 1").execute(&state.pool).await?;
-        let mut cache = state.cache.get_multiplexed_async_connection().await?;
+        let mut cache = state.cache.clone();
         redis::cmd("PING").exec_async(&mut cache).await?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     };
