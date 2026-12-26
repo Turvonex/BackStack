@@ -21,6 +21,8 @@ export async function chooseTrack(track: Track, request: Request = apiRequest): 
 
 const SIGN_UP = "/register?next=/learn";
 
+const BLURB: Record<Track, string> = { node: "track.nodeLine", python: "track.pythonLine", go: "track.goLine", rust: "track.rustBlurb" };
+
 interface Props {
   lang: Lang;
   current: Track | null;
@@ -105,7 +107,7 @@ export function TrackChooser({ lang, current, variant, signedIn, lessonCount, ho
             className={`flex flex-col rounded-xl border p-5 ${track === current ? "border-border-strong bg-surface" : "border-border"}`}
           >
             <h3 className="text-lg font-semibold">{name(track)}</h3>
-            <p className="mt-1 text-sm text-muted">{t(lang, `track.${track}Line`)}</p>
+            <p className="mt-1 text-sm text-muted">{t(lang, BLURB[track])}</p>
             <p className="mt-2 text-xs font-medium text-subtle">{t(lang, "track.meta", { n: lessonCount, h: hours })}</p>
             <div className="mt-auto pt-4">{action(track)}</div>
           </div>

@@ -129,6 +129,11 @@ describe("ChallengeStatement", () => {
     expect(none.indexOf("app.get(")).toBeLessThan(none.indexOf("@app.get("));
     expect(none).not.toContain("<details");
   });
+  it("shows no Rust starter until a challenge has one", () => {
+    for (const track of ["node", null] as const) {
+      expect(render("01-health-check", track)).not.toContain("Rust");
+    }
+  });
   it("a Go learner sees the Go starter first, with Node and Python folded away", () => {
     const html = render("01-health-check", "go");
     const folded = html.indexOf("<details");

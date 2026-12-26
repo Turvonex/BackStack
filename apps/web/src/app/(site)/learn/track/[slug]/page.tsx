@@ -6,7 +6,7 @@ import { MDXRemote } from "next-mdx-remote/rsc";
 import { cookies } from "next/headers";
 import { trackMdxOptions } from "@/lib/mdx";
 import { FLAVOR_COOKIE, parseFlavor } from "@/lib/codeFlavor";
-import { getTrackLesson, listTrackLessons } from "@/lib/tracks";
+import { RUST_FROM_ORDER, getTrackLesson, listTrackLessons } from "@/lib/tracks";
 import { nextInOrder } from "@/lib/course";
 import { trackHref, trackKey, trackMinutes } from "@/lib/trackCourse";
 import { getPrefs } from "@/lib/prefsServer";
@@ -22,6 +22,7 @@ import { Icon } from "@/components/sidebar/parts";
 import { trackComponents, trackForPage } from "@/components/track/trackMdx";
 import { FlavorRoot, FlavorSwitch } from "@/components/track/FlavorSwitch";
 import { TrackChooser } from "@/components/track/TrackChooser";
+import { RustSetup } from "@/components/track/RustSetup";
 import { ChallengeNote } from "@/components/track/ChallengeNote";
 import { PracticeQuiz } from "@/components/track/PracticeQuiz";
 import { headingComponents } from "@/components/lesson/Headings";
@@ -98,6 +99,7 @@ export default async function TrackLessonPage({ params }: { params: Promise<{ sl
         </p>
         <h1 className="mt-1.5 text-3xl font-bold tracking-tight">{title}</h1>
       </header>
+      {shown === "rust" && meta.order < RUST_FROM_ORDER ? <RustSetup lang={lang} /> : null}
       {shown === "node" ? (
         // The whole lesson follows one TypeScript / JavaScript choice; the top switch sets it before the first command.
         <FlavorRoot initial={flavor}>

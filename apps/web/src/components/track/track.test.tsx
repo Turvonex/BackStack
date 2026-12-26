@@ -36,6 +36,18 @@ describe("trackComponents", () => {
     expect(renderToStaticMarkup(<Only node><p>node prose</p></Only>)).toBe("");
     expect(renderToStaticMarkup(<Only python><p>python prose</p></Only>)).toBe("");
   });
+  it("shows Rust blocks only on the Rust track", () => {
+    const { Code, Only } = trackComponents("rust");
+    expect(renderToStaticMarkup(<Code rust><p>rust code</p></Code>)).toBe("<p>rust code</p>");
+    expect(renderToStaticMarkup(<Only rust><p>rust prose</p></Only>)).toBe("<p>rust prose</p>");
+    expect(renderToStaticMarkup(<Code node><p>node code</p></Code>)).toBe("");
+    expect(renderToStaticMarkup(<Code go><p>go code</p></Code>)).toBe("");
+    for (const track of ["node", "python", "go"] as const) {
+      const other = trackComponents(track);
+      expect(renderToStaticMarkup(<other.Code rust><p>rust code</p></other.Code>)).toBe("");
+      expect(renderToStaticMarkup(<other.Only rust><p>rust prose</p></other.Only>)).toBe("");
+    }
+  });
   it("hides Go blocks on the other tracks", () => {
     for (const track of ["node", "python"] as const) {
       const { Code, Only } = trackComponents(track);
@@ -120,6 +132,7 @@ describe("TrackChooser", () => {
     expect(html.match(/<h3/g)).toHaveLength(3);
     for (const name of ["Node.js", "Python", "Go"]) expect(html).toContain(`>${name}</h3>`);
     expect(html).toContain(enMessages["track.goLine"]);
+    expect(html).not.toContain("Rust");
   });
   it("sends signed-out visitors to sign up", () => {
     const html = renderToStaticMarkup(<TrackChooser {...props} variant="cards" current={null} signedIn={false} />);

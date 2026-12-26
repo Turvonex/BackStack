@@ -26,6 +26,8 @@ describe("codeLabel", () => {
     expect(codeLabel("language-toml")).toBe("toml");
     expect(codeLabel("language-go")).toBe("Go");
     expect(codeLabel("language-golang")).toBe("Go");
+    expect(codeLabel("language-rust")).toBe("Rust");
+    expect(codeLabel("language-rs")).toBe("Rust");
     expect(codeLabel(undefined)).toBeNull();
   });
 });

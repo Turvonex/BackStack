@@ -3,8 +3,9 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import type { Track } from "@backstack/shared";
 import { defaultContentRoot } from "./content";
-import { findCodePairProblems, getTrackLesson, listTrackLessons, listTrackLessonsOrEmpty } from "./tracks";
+import { RUST_FROM_ORDER, findCodePairProblems, getTrackLesson, listTrackLessons, listTrackLessonsOrEmpty } from "./tracks";
 import en from "../messages/en.json";
 import { SITE_DESCRIPTION } from "./site";
 
@@ -147,11 +148,31 @@ describe("findCodePairProblems", () => {
     expect(findCodePairProblems(`${step(...all)}\n\ntext\n\n${step(...all)}`, all)).toEqual([]);
     expect(findCodePairProblems(`${step(...all)}\n\ntext\n\n${step("node", "python")}`, all)).toHaveLength(1);
   });
-  it("accepts Only go and rejects Only rust", () => {
+  it("accepts Only go and Only rust", () => {
     expect(findCodePairProblems("<Only go>\nx\n</Only>")).toEqual([]);
-    expect(findCodePairProblems("<Only rust>\nx\n</Only>")).toHaveLength(1);
+    expect(findCodePairProblems("<Only rust>\nx\n</Only>")).toEqual([]);
+  });
+
+  const withRust = ["node", "python", "go", "rust"] as const;
+  it("accepts node, python, go and rust in order", () => {
+    expect(findCodePairProblems(step(...withRust), withRust)).toEqual([]);
+    expect(findCodePairProblems(step(...withRust))).toEqual([]);
+  });
+  it("reports rust before go", () => {
+    const p = findCodePairProblems(step("node", "python", "rust", "go"));
+    expect(p).toHaveLength(1);
+    expect(p[0]).toMatch(/order.*<Code go>, <Code rust>/);
+  });
+  it("reports a missing rust block only when rust is required", () => {
+    expect(findCodePairProblems(step(...all), all)).toEqual([]);
+    const p = findCodePairProblems(step(...all), withRust);
+    expect(p).toHaveLength(1);
+    expect(p[0]).toMatch(/line 1: .*<Code go> block must be followed by a <Code rust> block/);
   });
 });
+
+/** Lessons from RUST_FROM_ORDER up to this order must have Rust code; each batch of Rust lessons raises it. */
+const RUST_LESSONS_THROUGH = 3;
 
 describe("repository content", () => {
   let lessons: Awaited<ReturnType<typeof listTrackLessons>> = [];
@@ -176,7 +197,9 @@ describe("repository content", () => {
       await expect(serialize(r.source, mdxOptions), l.slug).resolves.toBeTruthy();
       expect(r.source, l.slug).toMatch(/\*\*Goal:\*\*/);
       expect(r.source, l.slug).toMatch(/^## Try it\s*$/m);
-      expect(findCodePairProblems(r.source, ["node", "python", "go"]), l.slug).toEqual([]);
+      const rust = l.order >= RUST_FROM_ORDER && l.order <= RUST_LESSONS_THROUGH;
+      const required: Track[] = rust ? ["node", "python", "go", "rust"] : ["node", "python", "go"];
+      expect(findCodePairProblems(r.source, required), l.slug).toEqual([]);
       expect(r.source, l.slug).toMatch(/<Code node>/);
     }
   });

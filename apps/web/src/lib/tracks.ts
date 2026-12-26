@@ -50,6 +50,9 @@ export async function getTrackLesson(
   return { meta, source: body };
 }
 
+/** Rust is for people who know one language already: its code starts at this lesson order, a setup box covers the ones before. */
+export const RUST_FROM_ORDER = 4;
+
 const CODE_OPEN = new RegExp(`^<Code (${TRACKS.join("|")})>$`);
 const ONLY_NAMES: readonly string[] = [...TRACKS, "ts", "js"];
 

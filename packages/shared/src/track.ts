@@ -20,7 +20,7 @@ export const trackLessonMetaSchema = lessonMetaSchema.omit({ videoId: true }).ex
 
 export type TrackLessonMeta = z.infer<typeof trackLessonMetaSchema>;
 
-export const TRACKS = ["node", "python", "go"] as const;
+export const TRACKS = ["node", "python", "go", "rust"] as const;
 export type Track = (typeof TRACKS)[number];
 
 /** What the picker offers and the API accepts. A track joins once all its lessons exist. */
