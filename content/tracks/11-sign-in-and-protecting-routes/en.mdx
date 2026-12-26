@@ -75,11 +75,29 @@ token := hex.EncodeToString(random)
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo add rand@0.10 hex@0.4
+```
+
+```rust
+let token = hex::encode(rand::random::<[u8; 32]>());
+```
+
+</Code>
+
 That is 32 random bytes written as 64 hex characters, for example `9f2c...e41a`. There are more possibilities than any computer could ever try. Do not use `Math.random()` or Python's `random` module for this: they are not made for secrets.
 
 <Only go>
 
 In Go, `rand` here is `crypto/rand`. Do not use `math/rand` for secrets.
+
+</Only>
+
+<Only rust>
+
+In Rust, `rand::random` uses a generator that is made for secrets and seeded by the operating system.
 
 </Only>
 
@@ -123,9 +141,31 @@ func hashToken(token string) string {
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo add sha2@0.11
+```
+
+```rust
+// with "use sha2::{Digest, Sha256};" at the top
+// The database keeps only this hash, never the token itself.
+fn hash_token(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+```
+
+</Code>
+
 <Only go>
 
 In Go, SHA-256 is in the standard library too.
+
+</Only>
+
+<Only rust>
+
+SHA-256 is not in Rust's standard library, so it comes from the `sha2` crate.
 
 </Only>
 
@@ -875,6 +915,415 @@ func main() {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/main.rs
+use std::any::Any;
+use std::time::Duration;
+
+use argon2::Argon2;
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{self, PasswordHasher, PasswordVerifier};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use axum::http::header::AUTHORIZATION;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use tower_http::catch_panic::CatchPanicLayer;
+
+// Every handler can ask for the state. It holds what they all share.
+#[derive(Clone)]
+struct AppState {
+    pool: PgPool,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct User {
+    id: i32,
+    email: String,
+    name: String,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct Note {
+    id: i32,
+    text: String,
+}
+
+// A missing field becomes "", which the checks below refuse.
+#[derive(Deserialize)]
+struct Signup {
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Login {
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct CreateNote {
+    #[serde(default)]
+    text: String,
+}
+
+// UserId is the signed-in user. require_login adds it to the request.
+#[derive(Clone, Copy)]
+struct UserId(i32);
+
+// AppError is every error answer: a status and a message.
+struct AppError {
+    status: StatusCode,
+    message: String,
+}
+
+impl AppError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        AppError {
+            status,
+            message: message.into(),
+        }
+    }
+}
+
+// This is the one place that builds error answers.
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+// Any other error, such as one from the database, is logged and answers 500.
+// This is what lets a handler use `?` on it.
+impl<E: std::error::Error> From<E> for AppError {
+    fn from(error: E) -> Self {
+        eprintln!("{error}");
+        AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+    }
+}
+
+fn bad_request(message: &str) -> AppError {
+    AppError::new(StatusCode::BAD_REQUEST, message)
+}
+
+// read_body reads a JSON object into T. Its errors name a field, never a value.
+fn read_body<T: DeserializeOwned>(body: Result<Json<Value>, JsonRejection>) -> Result<T, AppError> {
+    let mut fields = match body {
+        Ok(Json(Value::Object(fields))) => fields,
+        Err(JsonRejection::MissingJsonContentType(_)) => {
+            return Err(bad_request("Content-Type must be application/json"));
+        }
+        _ => return Err(bad_request("Request body is not valid JSON")),
+    };
+    // A null field counts as a missing one.
+    fields.retain(|_, value| !value.is_null());
+
+    let body = Value::Object(fields);
+    serde_path_to_error::deserialize(&body).map_err(|error| {
+        let field = error.path().to_string();
+        let kind = match body.get(&field) {
+            Some(Value::Number(_)) => "number",
+            Some(Value::Bool(_)) => "bool",
+            Some(Value::String(_)) => "string",
+            Some(Value::Array(_)) => "array",
+            Some(Value::Object(_)) => "object",
+            _ => return bad_request("Request body is not valid JSON"),
+        };
+        bad_request(&format!("{field}: wrong type, got {kind}"))
+    })
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+// looks_like_email is a simple check: some text, one @, some text, a dot and some text.
+fn looks_like_email(email: &str) -> bool {
+    let Some((user, domain)) = email.split_once('@') else {
+        return false;
+    };
+    !user.is_empty()
+        && !domain.contains('@')
+        && !email.contains(char::is_whitespace)
+        && domain
+            .match_indices('.')
+            .any(|(i, _)| i > 0 && i < domain.len() - 1)
+}
+
+// clean_email trims and lower-cases an email, then checks its shape.
+fn clean_email(raw: &str) -> Result<String, AppError> {
+    let email = raw.trim().to_lowercase();
+    if email.chars().count() > 254 || !looks_like_email(&email) {
+        return Err(bad_request("email: must be an email address"));
+    }
+    Ok(email)
+}
+
+// The message names the field, never the value.
+fn check_length(field: &str, value: &str, min: usize, max: usize) -> Result<(), AppError> {
+    if !(min..=max).contains(&value.chars().count()) {
+        let message = format!("{field}: must be {min} to {max} characters");
+        return Err(AppError::new(StatusCode::BAD_REQUEST, message));
+    }
+    Ok(())
+}
+
+fn parse_id(text: &str) -> Result<i32, AppError> {
+    match text.parse::<i32>() {
+        Ok(id) if id >= 1 => Ok(id),
+        _ => Err(bad_request(
+            "id must be a whole number from 1 to 2147483647",
+        )),
+    }
+}
+
+// The database keeps only this hash, never the token itself.
+fn hash_token(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+// Hashing is slow on purpose, so it runs on a thread where waiting is fine.
+async fn hash_password(password: String) -> Result<String, AppError> {
+    let hash = tokio::task::spawn_blocking(move || {
+        Argon2::default()
+            .hash_password(password.as_bytes())
+            .map(|hash| hash.to_string())
+    })
+    .await??;
+    Ok(hash)
+}
+
+async fn verify_password(password: String, stored: String) -> Result<bool, AppError> {
+    let checked = tokio::task::spawn_blocking(move || {
+        let hash = PasswordHash::new(&stored)?;
+        Argon2::default().verify_password(password.as_bytes(), &hash)
+    })
+    .await?;
+    match checked {
+        Ok(()) => Ok(true),
+        Err(password_hash::Error::PasswordInvalid) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+// require_login runs before the handlers it guards and remembers who is signed in.
+async fn require_login(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    let token = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or("");
+    let wrong = || AppError::new(StatusCode::UNAUTHORIZED, "Missing or invalid token");
+    if token.is_empty() {
+        return Err(wrong());
+    }
+    let token_hash = hash_token(token);
+    let found: Option<i32> = sqlx::query_scalar(
+        "select user_id from sessions where token_hash = $1 and expires_at > now()",
+    )
+    .bind(token_hash)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some(user_id) = found else {
+        return Err(wrong());
+    };
+    request.extensions_mut().insert(UserId(user_id));
+    Ok(next.run(request).await)
+}
+
+async fn signup(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<(StatusCode, Json<User>), AppError> {
+    let body: Signup = read_body(body)?;
+    let email = clean_email(&body.email)?;
+    check_length("password", &body.password, 8, 200)?;
+    let name = body.name.trim();
+    check_length("name", name, 1, 100)?;
+
+    let password_hash = hash_password(body.password).await?;
+
+    let inserted = sqlx::query_as(
+        "insert into users (email, password_hash, name) values ($1, $2, $3) returning id, email, name",
+    )
+    .bind(email)
+    .bind(password_hash)
+    .bind(name)
+    .fetch_one(&state.pool)
+    .await;
+    match inserted {
+        Ok(user) => Ok((StatusCode::CREATED, Json(user))),
+        Err(sqlx::Error::Database(error)) if error.is_unique_violation() => Err(AppError::new(
+            StatusCode::CONFLICT,
+            "An account with this email already exists",
+        )),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn login(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Value>, AppError> {
+    let body: Login = read_body(body)?;
+    let email = clean_email(&body.email)?;
+    check_length("password", &body.password, 1, 200)?;
+
+    let wrong = || AppError::new(StatusCode::UNAUTHORIZED, "Wrong email or password");
+    let found: Option<(i32, String)> =
+        sqlx::query_as("select id, password_hash from users where email = $1")
+            .bind(email)
+            .fetch_optional(&state.pool)
+            .await?;
+    let Some((id, password_hash)) = found else {
+        return Err(wrong());
+    };
+    if !verify_password(body.password, password_hash).await? {
+        return Err(wrong());
+    }
+
+    let token = hex::encode(rand::random::<[u8; 32]>());
+    sqlx::query(
+        "insert into sessions (token_hash, user_id, expires_at) values ($1, $2, now() + interval '30 days')",
+    )
+    .bind(hash_token(&token))
+    .bind(id)
+    .execute(&state.pool)
+    .await?;
+    Ok(Json(json!({ "token": token })))
+}
+
+async fn list_notes(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+) -> Result<Json<Vec<Note>>, AppError> {
+    let notes = sqlx::query_as("select id, text from notes where user_id = $1 order by id")
+        .bind(user_id)
+        .fetch_all(&state.pool)
+        .await?;
+    Ok(Json(notes))
+}
+
+// read_note_text reads a {"text": "..."} body and checks it.
+fn read_note_text(body: Result<Json<Value>, JsonRejection>) -> Result<String, AppError> {
+    let body: CreateNote = read_body(body)?;
+    let text = body.text.trim();
+    check_length("text", text, 1, 500)?;
+    Ok(text.to_string())
+}
+
+async fn create_note(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<(StatusCode, Json<Note>), AppError> {
+    let text = read_note_text(body)?;
+    let note =
+        sqlx::query_as("insert into notes (user_id, text) values ($1, $2) returning id, text")
+            .bind(user_id)
+            .bind(text)
+            .fetch_one(&state.pool)
+            .await?;
+    Ok((StatusCode::CREATED, Json(note)))
+}
+
+async fn read_note(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    Path(id): Path<String>,
+) -> Result<Json<Note>, AppError> {
+    let id = parse_id(&id)?;
+    let note = sqlx::query_as("select id, text from notes where id = $1 and user_id = $2")
+        .bind(id)
+        .bind(user_id)
+        .fetch_optional(&state.pool)
+        .await?;
+    let not_there = || AppError::new(StatusCode::NOT_FOUND, "Note not found");
+    note.map(Json).ok_or_else(not_there)
+}
+
+async fn not_found() -> AppError {
+    AppError::new(StatusCode::NOT_FOUND, "Not Found")
+}
+
+// A panic is a bug. It still answers in our shape, and Rust prints it in the terminal.
+fn handle_panic(_: Box<dyn Any + Send>) -> Response {
+    AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
+}
+
+#[tokio::main]
+async fn main() {
+    dotenvy::dotenv().ok(); // copies .env into the environment, if the file is there
+    let Ok(database_url) = std::env::var("DATABASE_URL") else {
+        eprintln!("DATABASE_URL is not set. Put it in your .env file.");
+        std::process::exit(1);
+    };
+    // "lazy" means connections open when the first query needs one.
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(10))
+        .connect_lazy(&database_url)
+        .expect("DATABASE_URL is not a valid connection string");
+
+    let state = AppState { pool };
+
+    // every path under /notes needs a token
+    let notes = Router::new()
+        .route("/notes", get(list_notes).post(create_note))
+        .route("/notes/{id}", get(read_note))
+        .route("/notes/", get(not_found).post(not_found))
+        .route("/notes/{id}/", get(not_found).post(not_found))
+        .route("/notes/{id}/{*rest}", get(not_found).post(not_found))
+        .method_not_allowed_fallback(not_found)
+        // route_layer guards the routes above this line, not the ones below it
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_login));
+
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/signup", post(signup))
+        .route("/login", post(login))
+        .merge(notes)
+        .fallback(not_found)
+        .method_not_allowed_fallback(not_found)
+        .layer(CatchPanicLayer::custom(handle_panic))
+        .with_state(state);
+
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .expect("could not listen on the port");
+    println!("Server listening on port {port}");
+    axum::serve(listener, app)
+        .await
+        .expect("the server stopped");
+}
+```
+
+</Code>
+
 Run it as in T10.
 
 ## What the code does
@@ -907,6 +1356,15 @@ Run it as in T10.
 2. **`requireLogin`** wraps a handler. It looks up the token's hash, puts the user id into the request's **context**, and only then calls `next`.
 3. **`mux.Handle("/notes", requireLogin(notes))`** and the `"/notes/"` line guard every path under `/notes`, so a notes route you add to `notes` later is protected too.
 4. **Every notes query uses `userID(r)`**, so someone else's note answers the same `404` as a missing one.
+
+</Only>
+
+<Only rust>
+
+1. **`/login`** loads the user by email with `fetch_optional`. An unknown email and a wrong password both return the same `401`, and `verify_password` runs argon2 on its own thread.
+2. **`require_login`** is a middleware. It looks up the token's hash and puts `UserId` into the request, which handlers read with `Extension(UserId(user_id))`.
+3. **`route_layer`** guards every route listed above it in the `notes` router, so add a new notes route above that line. A route added below it, or in the other router, is open to anyone.
+4. **Every notes query uses `user_id`**, so someone else's note answers the same `404` as a missing one.
 
 </Only>
 
