@@ -53,6 +53,18 @@ go mod init form-demo
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo new form-demo
+cd form-demo
+cargo add axum@0.8 serde_json@1.0
+cargo add serde@1.0 --features derive
+cargo add tokio@1.55 --features macros,rt-multi-thread,net
+```
+
+</Code>
+
 ## 2. Check the form
 
 Each field has one message, whatever was wrong with it, so you write the words and the library's never reach the page. Fields you did not ask for are dropped.
@@ -262,6 +274,110 @@ func main() {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/main.rs
+use std::collections::BTreeMap;
+
+use axum::extract::DefaultBodyLimit;
+use axum::extract::rejection::JsonRejection;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+#[derive(Serialize)]
+struct Signup {
+    age: i64,
+    email: String,
+    name: String,
+}
+
+// A struct keeps the fields in this order.
+#[derive(Serialize)]
+struct BadForm {
+    error: &'static str,
+    fields: BTreeMap<&'static str, &'static str>,
+}
+
+fn looks_like_email(email: &str) -> bool {
+    let Some((user, domain)) = email.split_once('@') else {
+        return false;
+    };
+    !user.is_empty()
+        && !domain.contains('@')
+        && !email.contains(char::is_whitespace)
+        && domain
+            .match_indices('.')
+            .any(|(i, _)| i > 0 && i < domain.len() - 1)
+}
+
+// check_signup checks every field, so the answer lists all the bad ones.
+// A missing field, a null and a wrong type all get the field's one message.
+fn check_signup(raw: &Value) -> Result<Signup, BTreeMap<&'static str, &'static str>> {
+    let mut bad = BTreeMap::new();
+
+    let age = raw["age"]
+        .as_f64()
+        .filter(|age| age.fract() == 0.0 && (13.0..=120.0).contains(age));
+    if age.is_none() {
+        bad.insert("age", "must be a whole number from 13 to 120");
+    }
+
+    let email = raw["email"].as_str().unwrap_or_default().trim();
+    if email.chars().count() > 254 || !looks_like_email(email) {
+        bad.insert("email", "must be an email address");
+    }
+
+    let name = raw["name"].as_str().unwrap_or_default().trim();
+    if !(1..=80).contains(&name.chars().count()) {
+        bad.insert("name", "must be 1 to 80 characters");
+    }
+
+    match age {
+        Some(age) if bad.is_empty() => Ok(Signup {
+            age: age as i64,
+            email: email.to_string(),
+            name: name.to_string(),
+        }),
+        _ => Err(bad),
+    }
+}
+
+async fn signup(body: Result<Json<Value>, JsonRejection>) -> Response {
+    let error = "Invalid request body";
+    let raw = match body {
+        Ok(Json(raw)) if raw.is_object() => raw,
+        _ => return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
+    };
+    match check_signup(&raw) {
+        Ok(body) => (StatusCode::CREATED, Json(body)).into_response(), // save it here
+        Err(fields) => (StatusCode::BAD_REQUEST, Json(BadForm { error, fields })).into_response(),
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let app = Router::new()
+        .route("/signup", post(signup))
+        .layer(DefaultBodyLimit::max(100_000));
+
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .expect("could not listen on the port");
+    println!("Server listening on port {port}");
+    axum::serve(listener, app)
+        .await
+        .expect("the server stopped");
+}
+```
+
+</Code>
+
 ## 3. Run it
 
 <Code node>
@@ -284,6 +400,14 @@ python main.py
 
 ```bash
 go run .
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo run
 ```
 
 </Code>

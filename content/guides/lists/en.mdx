@@ -49,6 +49,19 @@ go get github.com/jackc/pgx/v5/pgxpool@v5.14.0 github.com/joho/godotenv
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo new lists-demo
+cd lists-demo
+cargo add axum@0.8 serde_json@1.0 dotenvy@0.15 base64@0.23
+cargo add serde@1.0 --features derive
+cargo add tokio@1.55 --features macros,rt-multi-thread,net
+cargo add sqlx@0.9 --no-default-features --features runtime-tokio,tls-rustls,postgres,derive
+```
+
+</Code>
+
 Make a file named `.env` with the address of your Postgres database, and keep it out of Git:
 
 ```bash
@@ -477,6 +490,181 @@ func main() {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/main.rs
+use std::collections::HashMap;
+
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sqlx::{AssertSqlSafe, PgPool};
+
+const MAX_CURSOR_TIME: i64 = 4_102_444_800_000_000; // the year 2100, in microseconds
+
+#[derive(Serialize, sqlx::FromRow)]
+struct Article {
+    id: i32,
+    title: String,
+    status: String,
+    // Read for the cursor, never sent.
+    #[serde(skip)]
+    created: i64,
+}
+
+#[derive(Serialize)]
+struct Page {
+    items: Vec<Article>,
+    next: Option<String>, // None is sent as null
+}
+
+#[derive(Serialize, Deserialize)]
+struct Cursor {
+    t: i64,
+    i: i32,
+}
+
+struct AppError {
+    status: StatusCode,
+    message: String,
+}
+
+impl AppError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        AppError {
+            status,
+            message: message.into(),
+        }
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+// Any other error is a 500. The details stay in your log.
+impl<E: std::error::Error> From<E> for AppError {
+    fn from(error: E) -> Self {
+        eprintln!("{error}");
+        AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+    }
+}
+
+fn bad_request(message: &str) -> AppError {
+    AppError::new(StatusCode::BAD_REQUEST, message)
+}
+
+// Anyone can send any cursor, so check what is inside.
+fn decode_cursor(cursor: &str) -> Option<Cursor> {
+    if cursor.len() > 200 {
+        return None;
+    }
+    let text = URL_SAFE_NO_PAD.decode(cursor).ok()?;
+    let data: Cursor = serde_json::from_slice(&text).ok()?;
+    ((0..=MAX_CURSOR_TIME).contains(&data.t) && data.i >= 1).then_some(data)
+}
+
+async fn list_articles(
+    State(pool): State<PgPool>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Page>, AppError> {
+    let limit = query.get("limit").map_or("20", String::as_str);
+    let limit = limit
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=50).contains(n) && !limit.starts_with(['0', '+']))
+        .ok_or_else(|| bad_request("limit must be a whole number from 1 to 50"))?;
+
+    // The allow-list: the SQL for each name is text you wrote.
+    let (order, after) = match query.get("sort").map_or("created_at", String::as_str) {
+        "created_at" => ("created_at, id", ">"),
+        "-created_at" => ("created_at desc, id desc", "<"),
+        _ => return Err(bad_request("sort must be created_at or -created_at")),
+    };
+
+    let mut filter = "true".to_string();
+    let mut placeholders = 0;
+    let status = query.get("status");
+    if let Some(status) = status {
+        if status != "draft" && status != "published" {
+            return Err(bad_request("status must be draft or published"));
+        }
+        placeholders += 1;
+        filter += &format!(" and status = ${placeholders}");
+    }
+    let cursor = match query.get("cursor") {
+        Some(text) => Some(decode_cursor(text).ok_or_else(|| bad_request("cursor is not valid"))?),
+        None => None,
+    };
+    if cursor.is_some() {
+        let (t, i) = (placeholders + 1, placeholders + 2);
+        placeholders += 2;
+        filter += &format!(
+            " and (created_at, id) {after} (timestamptz 'epoch' + ${t}::bigint * interval '1 microsecond', ${i})"
+        );
+    }
+
+    // AssertSqlSafe: every piece of this text is ours. Values go in the placeholders.
+    let sql = AssertSqlSafe(format!(
+        "select id, title, status, (extract(epoch from created_at) * 1000000)::bigint as created
+         from articles where {filter} order by {order} limit ${}",
+        placeholders + 1
+    ));
+    // Bind in the same order as the placeholders.
+    let mut select = sqlx::query_as::<_, Article>(sql);
+    if let Some(status) = status {
+        select = select.bind(status);
+    }
+    if let Some(cursor) = cursor {
+        select = select.bind(cursor.t).bind(cursor.i);
+    }
+    let mut items = select.bind(limit as i64 + 1).fetch_all(&pool).await?;
+
+    let mut next = None;
+    if items.len() > limit {
+        items.truncate(limit); // the extra row means there is a next page
+        let last = &items[limit - 1];
+        let data = Cursor {
+            t: last.created,
+            i: last.id,
+        };
+        next = Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&data)?));
+    }
+    Ok(Json(Page { items, next }))
+}
+
+#[tokio::main]
+async fn main() {
+    dotenvy::dotenv().ok();
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL is not set");
+    let pool = PgPool::connect_lazy(&database_url).expect("DATABASE_URL is not valid");
+
+    let app = Router::new()
+        .route("/articles", get(list_articles))
+        .with_state(pool);
+
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .expect("could not listen on the port");
+    println!("Server listening on port {port}");
+    axum::serve(listener, app)
+        .await
+        .expect("the server stopped");
+}
+```
+
+</Code>
+
 ## 4. Run it
 
 <Code node>
@@ -499,6 +687,14 @@ python main.py
 
 ```bash
 go run .
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo run
 ```
 
 </Code>
