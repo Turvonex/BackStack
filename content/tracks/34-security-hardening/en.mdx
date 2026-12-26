@@ -102,6 +102,44 @@ return logRequests(addSecurityHeaders(mux))
 
 </Code>
 
+<Code rust>
+
+A short function sets the headers yourself:
+
+```rust
+// src/app.rs: add these to the imports, skipping any you already have
+use axum::http::HeaderValue;
+use axum::middleware::map_response;
+```
+
+```rust
+// src/app.rs: near the other helpers
+const SECURITY_HEADERS: [(&str, &str); 5] = [
+    ("x-content-type-options", "nosniff"),
+    ("x-frame-options", "DENY"),
+    ("referrer-policy", "no-referrer"),
+    ("strict-transport-security", "max-age=31536000; includeSubDomains"),
+    ("cross-origin-resource-policy", "same-origin"),
+];
+
+async fn add_security_headers(mut response: Response) -> Response {
+    for (name, value) in SECURITY_HEADERS {
+        response
+            .headers_mut()
+            .insert(name, HeaderValue::from_static(value));
+    }
+    response
+}
+```
+
+In `new_app`, add this just above the line that adds `log_requests`, because each `.layer` wraps the ones above it:
+
+```rust
+.layer(map_response(add_security_headers))
+```
+
+</Code>
+
 ### 2. Allow only your front end (CORS)
 
 A browser won't let a script on `https://some-site.example` read answers from your API unless your API says that site is allowed, in the `Access-Control-Allow-Origin` header. Add the setting:
@@ -195,6 +233,62 @@ return logRequests(addSecurityHeaders(allowFrontEnd(mux)))
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo add tower-http@0.7 --features cors
+```
+
+```rust
+// src/config.rs: add to the Settings struct
+pub cors_origin: String,
+```
+
+```rust
+// src/config.rs: in load_config, add this field where Settings is built
+cors_origin: std::env::var("CORS_ORIGIN")
+    .unwrap_or_else(|_| "http://localhost:5173".to_string()),
+```
+
+If a test builds `Settings` by hand, add `cors_origin: String::new()` there too.
+
+```rust
+// src/app.rs: add these to the imports, skipping any you already have
+use axum::http::header::RETRY_AFTER;
+use axum::http::{HeaderName, Method};
+use tower_http::cors::{AllowHeaders, CorsLayer};
+```
+
+```rust
+// src/app.rs: near the other helpers
+// Only this origin's pages may read the answers in a browser.
+fn allow_front_end(origin: &str) -> CorsLayer {
+    let origin = HeaderValue::from_str(origin).expect("CORS_ORIGIN is not a valid origin");
+    CorsLayer::new()
+        // a list, so the header is sent only when the request comes from that origin
+        .allow_origin([origin])
+        .allow_methods([
+            Method::GET,
+            Method::HEAD,
+            Method::PUT,
+            Method::PATCH,
+            Method::POST,
+            Method::DELETE,
+        ])
+        // allows the headers the browser asks for, Authorization included
+        .allow_headers(AllowHeaders::mirror_request())
+        .expose_headers([HeaderName::from_static("x-request-id"), RETRY_AFTER])
+}
+```
+
+In `new_app`, add this just above the security headers line:
+
+```rust
+.layer(allow_front_end(&state.config.cors_origin))
+```
+
+</Code>
+
 `http://localhost:5173` is where front-end dev servers usually run. On Render, set `CORS_ORIGIN` to your real front end's address, such as `https://notes.example.com`.
 
 ### 3. Limit the size of JSON bodies
@@ -280,6 +374,57 @@ func rawBody(r *http.Request) ([]byte, error) {
 
 </Code>
 
+<Code rust>
+
+Axum already refuses bodies over 2 MB. Lower that limit, and answer in your own shape:
+
+```rust
+// src/app.rs: add these to the imports, skipping any you already have
+use axum::extract::DefaultBodyLimit;
+use axum::http::header::CONTENT_TYPE;
+```
+
+```rust
+// src/app.rs: near read_body
+const MAX_JSON: usize = 100_000;
+
+fn too_large() -> AppError {
+    AppError::new(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large")
+}
+
+// Axum refuses a too big body in plain text, for example on the webhook. This
+// gives such answers our shape. Our own 413 answers are JSON and stay as they are.
+async fn json_too_large(response: Response) -> Response {
+    let ours = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .is_some_and(|value| value == "application/json");
+    if response.status() == StatusCode::PAYLOAD_TOO_LARGE && !ours {
+        return too_large().into_response();
+    }
+    response
+}
+```
+
+In `read_body`, add this arm just above the `_ =>` arm:
+
+```rust
+Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+    return Err(too_large());
+}
+```
+
+In `new_app`, add these two lines just above the `allow_front_end` line:
+
+```rust
+.layer(DefaultBodyLimit::max(MAX_JSON))
+.layer(map_response(json_too_large))
+```
+
+A `DefaultBodyLimit` on one route wins over this one, so your T22 upload route needs its own: `post(upload_attachment).layer(DefaultBodyLimit::max(3 * 1024 * 1024))`.
+
+</Code>
+
 The limit is for JSON only. File uploads keep their own 2 MB limit from T22.
 
 ### 4. Check your packages
@@ -314,6 +459,17 @@ go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 ```
 
 `govulncheck` lists the known problems your code reaches, in packages and in Go itself; fix them with `go get <package>@<fixed version>` or a newer Go. If a fix raises the `go` line in `go.mod`, change the `golang:1.26-alpine` image in your `Dockerfile` to match.
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo install cargo-audit --locked
+cargo audit
+```
+
+The install takes a few minutes, once. To fix a listed problem, run `cargo update <crate>`, or raise the version in `Cargo.toml`; a `warning` such as `unmaintained` is not a security hole.
 
 </Code>
 
@@ -372,6 +528,20 @@ func main() {
 
 </Only>
 
+<Only rust>
+
+Write a tiny program once, in `src/bin/big.rs`, then run `cargo run --bin big`:
+
+```rust
+// src/bin/big.rs
+fn main() {
+    let body = format!(r#"{{"text":"{}"}}"#, "x".repeat(200_000));
+    std::fs::write("big.json", body).expect("could not write big.json");
+}
+```
+
+</Only>
+
 ```bash
 curl -i -X POST http://localhost:3000/v2/notes -H "Authorization: Bearer PASTE_TOKEN_HERE" -H "Content-Type: application/json" --data-binary "@big.json"
 ```
@@ -387,5 +557,11 @@ The answer is `413` with `{"error":"Request body is too large"}`, and the note i
 <Only go>
 
 In Go, the command is the `govulncheck` one from step 4.
+
+</Only>
+
+<Only rust>
+
+In Rust, the command is the `cargo audit` one from step 4.
 
 </Only>
