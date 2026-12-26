@@ -69,6 +69,16 @@ Routes become short, and every error looks the same. The handler also catches va
 
 Replace your file with this. It is the final version of the todo API.
 
+<Only rust>
+
+Add one crate first. It turns a crash into a normal answer:
+
+```bash
+cargo add tower-http@0.7 --features catch-panic
+```
+
+</Only>
+
 <Code node>
 
 ```ts
@@ -609,6 +619,261 @@ func main() {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/main.rs
+use std::any::Any;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use tower_http::catch_panic::CatchPanicLayer;
+
+#[derive(Clone, Serialize)]
+struct Todo {
+    id: i32,
+    title: String,
+    done: bool,
+}
+
+// An Option stays None when the client did not send the field.
+#[derive(Deserialize)]
+struct CreateTodo {
+    title: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpdateTodo {
+    title: Option<String>,
+    done: Option<bool>,
+}
+
+#[derive(Default)]
+struct Store {
+    todos: Vec<Todo>,
+    last_id: i32,
+}
+
+// Requests run at the same time, so a lock guards the store.
+type Shared = Arc<Mutex<Store>>;
+
+// AppError is every error answer: a status and a message.
+struct AppError {
+    status: StatusCode,
+    message: String,
+}
+
+impl AppError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        AppError {
+            status,
+            message: message.into(),
+        }
+    }
+}
+
+// This is the one place that builds error answers.
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+fn bad_request(message: &str) -> AppError {
+    AppError::new(StatusCode::BAD_REQUEST, message)
+}
+
+// read_body turns axum's reasons for refusing a body into our error answers.
+fn read_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, AppError> {
+    match body {
+        Ok(Json(value)) => Ok(value),
+        // Valid JSON, wrong types: the text names the field.
+        Err(JsonRejection::JsonDataError(error)) => {
+            let text = error.body_text();
+            let text = text
+                .strip_prefix("Failed to deserialize the JSON body into the target type: ")
+                .unwrap_or(&text);
+            let text = text
+                .rsplit_once(" at line ")
+                .map_or(text, |(start, _)| start);
+            Err(bad_request(text))
+        }
+        Err(JsonRejection::MissingJsonContentType(_)) => {
+            Err(bad_request("Content-Type must be application/json"))
+        }
+        Err(_) => Err(bad_request("Request body is not valid JSON")),
+    }
+}
+
+// check_title trims a title and checks its length.
+fn check_title(title: &str) -> Result<String, AppError> {
+    let title = title.trim();
+    let length = title.chars().count();
+    if !(1..=200).contains(&length) {
+        return Err(bad_request("title: must be 1 to 200 characters"));
+    }
+    Ok(title.to_string())
+}
+
+fn parse_id(id_text: &str) -> Result<i32, AppError> {
+    id_text
+        .parse()
+        .map_err(|_| bad_request("id must be a whole number"))
+}
+
+// find_todo returns the position of the todo in the list.
+fn find_todo(todos: &[Todo], id: i32) -> Result<usize, AppError> {
+    todos
+        .iter()
+        .position(|todo| todo.id == id)
+        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "Todo not found"))
+}
+
+fn ensure_title_free(todos: &[Todo], title: &str, ignore_id: Option<i32>) -> Result<(), AppError> {
+    let taken = todos.iter().any(|todo| {
+        Some(todo.id) != ignore_id && todo.title.to_lowercase() == title.to_lowercase()
+    });
+    if taken {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            "A todo with this title already exists",
+        ));
+    }
+    Ok(())
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+async fn list_todos(
+    State(store): State<Shared>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Vec<Todo>>, AppError> {
+    let done = match query.get("done").map(String::as_str) {
+        None => None,
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        Some(_) => return Err(bad_request("done must be true or false")),
+    };
+    let store = store.lock().await;
+    let matching = store
+        .todos
+        .iter()
+        .filter(|todo| done.is_none_or(|done| todo.done == done))
+        .cloned()
+        .collect();
+    Ok(Json(matching))
+}
+
+async fn get_todo(
+    State(store): State<Shared>,
+    Path(id): Path<String>,
+) -> Result<Json<Todo>, AppError> {
+    let id = parse_id(&id)?;
+    let store = store.lock().await;
+    let i = find_todo(&store.todos, id)?;
+    Ok(Json(store.todos[i].clone()))
+}
+
+async fn create_todo(
+    State(store): State<Shared>,
+    body: Result<Json<CreateTodo>, JsonRejection>,
+) -> Result<(StatusCode, Json<Todo>), AppError> {
+    let body = read_body(body)?;
+    let Some(title) = body.title else {
+        return Err(bad_request("title: is required"));
+    };
+    let title = check_title(&title)?;
+
+    let mut store = store.lock().await;
+    ensure_title_free(&store.todos, &title, None)?;
+    store.last_id += 1;
+    let todo = Todo {
+        id: store.last_id,
+        title,
+        done: false,
+    };
+    store.todos.push(todo.clone());
+    Ok((StatusCode::CREATED, Json(todo)))
+}
+
+async fn update_todo(
+    State(store): State<Shared>,
+    Path(id): Path<String>,
+    body: Result<Json<UpdateTodo>, JsonRejection>,
+) -> Result<Json<Todo>, AppError> {
+    let id = parse_id(&id)?;
+    let body = read_body(body)?;
+    let title = body.title.as_deref().map(check_title).transpose()?;
+
+    let mut store = store.lock().await;
+    let i = find_todo(&store.todos, id)?;
+    if let Some(title) = title {
+        ensure_title_free(&store.todos, &title, Some(id))?;
+        store.todos[i].title = title;
+    }
+    if let Some(done) = body.done {
+        store.todos[i].done = done;
+    }
+    Ok(Json(store.todos[i].clone()))
+}
+
+async fn delete_todo(
+    State(store): State<Shared>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    let id = parse_id(&id)?;
+    let mut store = store.lock().await;
+    let i = find_todo(&store.todos, id)?;
+    store.todos.remove(i);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn not_found() -> AppError {
+    AppError::new(StatusCode::NOT_FOUND, "Not Found")
+}
+
+// A panic is a bug. It still answers in our shape, and Rust prints it in the terminal.
+fn handle_panic(_: Box<dyn Any + Send>) -> Response {
+    AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
+}
+
+#[tokio::main]
+async fn main() {
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/todos", get(list_todos).post(create_todo))
+        .route(
+            "/todos/{id}",
+            get(get_todo).patch(update_todo).delete(delete_todo),
+        )
+        .fallback(not_found)
+        .method_not_allowed_fallback(not_found)
+        .layer(CatchPanicLayer::custom(handle_panic))
+        .with_state(Shared::default());
+
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .expect("could not listen on the port");
+    println!("Server listening on port {port}");
+    axum::serve(listener, app)
+        .await
+        .expect("the server stopped");
+}
+```
+
+</Code>
+
 ## What changed
 
 <Only node>
@@ -646,6 +911,13 @@ Now the whole API answers in one shape. A client can handle any failure with the
 2. **Helpers that return errors.** `parseID`, `findTodo` and `ensureTitleFree` return an `httpError` when something is wrong, and `if err != nil { return err }` passes it on.
 3. **Unknown paths and crashes.** The `"/"` route answers `404` `{"error":"Not Found"}`. `recover` turns a panic into a `500` instead of a dropped connection.
 4. **`201` and `204`.** Pass `http.StatusCreated` to `writeJSON`; `w.WriteHeader(http.StatusNoContent)` sends no body.
+
+</Only>
+
+<Only rust>
+
+1. **`AppError`** carries a status and a message, and its `IntoResponse` is the only place that builds the answer. A handler returns `Err(...)`, and `?` passes a helper's error on.
+2. **Unknown paths, wrong methods and crashes.** `fallback` and `method_not_allowed_fallback` answer `404`, and `CatchPanicLayer` turns a panic into a `500`. `(StatusCode::CREATED, Json(todo))` answers `201`, and `StatusCode::NO_CONTENT` alone sends no body.
 
 </Only>
 
@@ -695,5 +967,11 @@ Each one says exactly which routes, statuses and bodies it checks, and your port
 <Only go>
 
 For exercise 4 in Go, empty the list with `todos = []Todo{}`, so it still prints `[]`.
+
+</Only>
+
+<Only rust>
+
+For exercise 4 in Rust, empty the list with `store.todos.clear()`.
 
 </Only>
