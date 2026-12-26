@@ -45,6 +45,12 @@ In Go, rule 4 also means no `log.Println(body)`.
 
 </Only>
 
+<Only rust>
+
+In Rust, rule 4 also means no `println!` of the body or the password. `Signup` does not derive `Debug`, so the whole struct cannot be printed by accident.
+
+</Only>
+
 ## The route
 
 `POST /signup` takes `{"email": "...", "password": "...", "name": "..."}` and answers:
@@ -89,6 +95,14 @@ go get github.com/alexedwards/argon2id@v1.0.0 golang.org/x/crypto@v0.62.0
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo add argon2@0.6
+```
+
+</Code>
+
 <Only node>
 
 `argon2` is the Node library for the algorithm. `argon2.hash(password)` returns a promise of the hash text, and `argon2.verify(hash, password)` (T11) checks a password against it.
@@ -104,6 +118,12 @@ go get github.com/alexedwards/argon2id@v1.0.0 golang.org/x/crypto@v0.62.0
 <Only go>
 
 `argon2id` is a Go library for the algorithm; `golang.org/x/crypto` does the hashing underneath, and naming its version gets you its security fixes. `argon2id.CreateHash(password, argon2id.DefaultParams)` returns the hash text, and `argon2id.ComparePasswordAndHash(password, hash)` (T11) checks a password against it.
+
+</Only>
+
+<Only rust>
+
+`argon2` is the Rust crate for the algorithm. `Argon2::default().hash_password(...)` makes the hash, and `verify_password` (T11) checks a password against it.
 
 </Only>
 
@@ -491,6 +511,223 @@ func main() {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/main.rs
+use std::any::Any;
+use std::time::Duration;
+
+use argon2::Argon2;
+use argon2::password_hash::PasswordHasher;
+use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use tower_http::catch_panic::CatchPanicLayer;
+
+// Every handler can ask for the state. It holds what they all share.
+#[derive(Clone)]
+struct AppState {
+    pool: PgPool,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct User {
+    id: i32,
+    email: String,
+    name: String,
+}
+
+// A missing field becomes "", which the checks below refuse.
+#[derive(Deserialize)]
+struct Signup {
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    name: String,
+}
+
+// AppError is every error answer: a status and a message.
+struct AppError {
+    status: StatusCode,
+    message: String,
+}
+
+impl AppError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        AppError {
+            status,
+            message: message.into(),
+        }
+    }
+}
+
+// This is the one place that builds error answers.
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+// Any other error, such as one from the database, is logged and answers 500.
+// This is what lets a handler use `?` on it.
+impl<E: std::error::Error> From<E> for AppError {
+    fn from(error: E) -> Self {
+        eprintln!("{error}");
+        AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+    }
+}
+
+fn bad_request(message: &str) -> AppError {
+    AppError::new(StatusCode::BAD_REQUEST, message)
+}
+
+// read_body turns axum's reasons for refusing a body into our error answers.
+fn read_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, AppError> {
+    match body {
+        Ok(Json(value)) => Ok(value),
+        // Valid JSON, wrong types: the text names the field.
+        Err(JsonRejection::JsonDataError(error)) => {
+            let text = error.body_text();
+            let text = text
+                .strip_prefix("Failed to deserialize the JSON body into the target type: ")
+                .unwrap_or(&text);
+            let text = text
+                .rsplit_once(" at line ")
+                .map_or(text, |(start, _)| start);
+            Err(bad_request(text))
+        }
+        Err(JsonRejection::MissingJsonContentType(_)) => {
+            Err(bad_request("Content-Type must be application/json"))
+        }
+        Err(_) => Err(bad_request("Request body is not valid JSON")),
+    }
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+// looks_like_email is a simple check: some text, one @, some text, a dot and some text.
+fn looks_like_email(email: &str) -> bool {
+    let Some((user, domain)) = email.split_once('@') else {
+        return false;
+    };
+    !user.is_empty()
+        && !domain.contains('@')
+        && !email.contains(char::is_whitespace)
+        && domain
+            .match_indices('.')
+            .any(|(i, _)| i > 0 && i < domain.len() - 1)
+}
+
+// clean_email trims and lower-cases an email, then checks its shape.
+fn clean_email(raw: &str) -> Result<String, AppError> {
+    let email = raw.trim().to_lowercase();
+    if email.chars().count() > 254 || !looks_like_email(&email) {
+        return Err(bad_request("email: must be an email address"));
+    }
+    Ok(email)
+}
+
+// The message names the field, never the value.
+fn check_length(field: &str, value: &str, min: usize, max: usize) -> Result<(), AppError> {
+    if !(min..=max).contains(&value.chars().count()) {
+        let message = format!("{field}: must be {min} to {max} characters");
+        return Err(AppError::new(StatusCode::BAD_REQUEST, message));
+    }
+    Ok(())
+}
+
+async fn signup(
+    State(state): State<AppState>,
+    body: Result<Json<Signup>, JsonRejection>,
+) -> Result<(StatusCode, Json<User>), AppError> {
+    let body = read_body(body)?;
+    let email = clean_email(&body.email)?;
+    check_length("password", &body.password, 8, 200)?;
+    let name = body.name.trim();
+    check_length("name", name, 1, 100)?;
+
+    // Hashing is slow on purpose, so it runs on a thread where waiting is fine.
+    let password = body.password;
+    let password_hash = tokio::task::spawn_blocking(move || {
+        Argon2::default()
+            .hash_password(password.as_bytes())
+            .map(|hash| hash.to_string())
+    })
+    .await??;
+
+    let inserted = sqlx::query_as(
+        "insert into users (email, password_hash, name) values ($1, $2, $3) returning id, email, name",
+    )
+    .bind(email)
+    .bind(password_hash)
+    .bind(name)
+    .fetch_one(&state.pool)
+    .await;
+    match inserted {
+        Ok(user) => Ok((StatusCode::CREATED, Json(user))),
+        Err(sqlx::Error::Database(error)) if error.is_unique_violation() => Err(AppError::new(
+            StatusCode::CONFLICT,
+            "An account with this email already exists",
+        )),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn not_found() -> AppError {
+    AppError::new(StatusCode::NOT_FOUND, "Not Found")
+}
+
+// A panic is a bug. It still answers in our shape, and Rust prints it in the terminal.
+fn handle_panic(_: Box<dyn Any + Send>) -> Response {
+    AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
+}
+
+#[tokio::main]
+async fn main() {
+    dotenvy::dotenv().ok(); // copies .env into the environment, if the file is there
+    let Ok(database_url) = std::env::var("DATABASE_URL") else {
+        eprintln!("DATABASE_URL is not set. Put it in your .env file.");
+        std::process::exit(1);
+    };
+    // "lazy" means connections open when the first query needs one.
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(10))
+        .connect_lazy(&database_url)
+        .expect("DATABASE_URL is not a valid connection string");
+
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/signup", post(signup))
+        .fallback(not_found)
+        .method_not_allowed_fallback(not_found)
+        .layer(CatchPanicLayer::custom(handle_panic))
+        .with_state(AppState { pool });
+
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .expect("could not listen on the port");
+    println!("Server listening on port {port}");
+    axum::serve(listener, app)
+        .await
+        .expect("the server stopped");
+}
+```
+
+</Code>
+
 Run it the way you did in T8:
 
 <Code node>
@@ -513,6 +750,14 @@ python main.py
 
 ```bash
 go run .
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo run
 ```
 
 </Code>
@@ -545,6 +790,15 @@ go run .
 2. **`argon2id.CreateHash`** makes the hash. It is slow on purpose, and only the hash goes into the query.
 3. **`returning id, email, name`** sends back only the columns that are safe to show.
 4. **Error `23505`** is Postgres's "unique violation". `errors.As` finds the Postgres error inside `err`, and the handler returns `409`.
+
+</Only>
+
+<Only rust>
+
+1. **`clean_email` and `check_length`** are the input rules, written by hand. The error text names the field, never the value.
+2. **`spawn_blocking`** runs the slow hash on a thread of its own, so other requests are not kept waiting.
+3. **`returning id, email, name`** sends back only the columns that are safe to show.
+4. **`is_unique_violation`** is Postgres's error `23505`, and the handler returns `409`.
 
 </Only>
 
@@ -590,6 +844,12 @@ In Go the numbers differ: `DefaultParams` writes `t=1`, and `p` is the number of
 
 </Only>
 
+<Only rust>
+
+In Rust the numbers differ too: the crate's defaults write `m=19456,t=2,p=1`.
+
+</Only>
+
 ## Use HTTPS on the internet
 
 Passwords and tokens travel in the request. On your computer, plain `http://localhost` is fine. A real server must use HTTPS, which hides the request from everyone on the way. Hosting services give you HTTPS, and you will see it when you deploy in Section 5. Never run a sign-up form over plain `http` on the internet.
@@ -604,5 +864,11 @@ Passwords and tokens travel in the request. On your computer, plain `http://loca
 <Only go>
 
 In Go, look through `main.go`. For exercise 4, add `log.Println(body)` after `readBody`.
+
+</Only>
+
+<Only rust>
+
+In Rust, look through `src/main.rs`. For exercise 4, add `println!("{}", body.password)` after `read_body`.
 
 </Only>
