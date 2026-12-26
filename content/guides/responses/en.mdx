@@ -47,6 +47,18 @@ go mod init responses-demo
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo new responses-demo
+cd responses-demo
+cargo add axum@0.8
+cargo add serde@1.0 --features derive
+cargo add tokio@1.55 --features macros,rt-multi-thread,net
+```
+
+</Code>
+
 ## 2. Write three answers
 
 | Route | Status | Extra header | Body |
@@ -185,6 +197,65 @@ func main() {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/main.rs
+use axum::http::{StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct Note {
+    id: i32,
+    title: &'static str,
+}
+
+// A tuple holds the parts of a response: status, headers, then body.
+async fn read_note() -> impl IntoResponse {
+    let note = Note {
+        id: 1,
+        title: "Buy milk",
+    };
+    // The reader's own browser may reuse this answer for 60 seconds.
+    ([(header::CACHE_CONTROL, "private, max-age=60")], Json(note))
+}
+
+async fn create_note() -> impl IntoResponse {
+    let note = Note {
+        id: 2,
+        title: "New note",
+    };
+    // Location says where the new thing is.
+    let location = [(header::LOCATION, "/notes/2")];
+    (StatusCode::CREATED, location, Json(note))
+}
+
+async fn delete_note() -> StatusCode {
+    StatusCode::NO_CONTENT // done, and nothing to send
+}
+
+#[tokio::main]
+async fn main() {
+    let app = Router::new()
+        .route("/notes/1", get(read_note).delete(delete_note))
+        .route("/notes", post(create_note));
+
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .expect("could not listen on the port");
+    println!("Server listening on port {port}");
+    axum::serve(listener, app)
+        .await
+        .expect("the server stopped");
+}
+```
+
+</Code>
+
 ## 3. Run it
 
 <Code node>
@@ -207,6 +278,14 @@ python main.py
 
 ```bash
 go run .
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo run
 ```
 
 </Code>

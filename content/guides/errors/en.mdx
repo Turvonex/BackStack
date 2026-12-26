@@ -47,6 +47,19 @@ go mod init errors-demo
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo new errors-demo
+cd errors-demo
+cargo add axum@0.8 serde_json@1.0
+cargo add serde@1.0 --features derive
+cargo add tokio@1.55 --features macros,rt-multi-thread,net
+cargo add tower-http@0.7 --features catch-panic
+```
+
+</Code>
+
 ## 2. One handler for every error
 
 A route only says what went wrong. One place turns that into the answer. `/boom` fails on purpose, to stand in for a bug. These routes read no body. A JSON body brings errors of its own (broken JSON, a missing field); the [status codes lesson](/learn/track/07-status-codes-and-errors) sends those through the same handler.
@@ -244,6 +257,108 @@ func main() {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/main.rs
+use std::any::Any;
+
+use axum::extract::Path;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde::Serialize;
+use serde_json::json;
+use tower_http::catch_panic::CatchPanicLayer;
+
+// AppError is an error that knows its status.
+struct AppError {
+    status: StatusCode,
+    message: String,
+}
+
+impl AppError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        AppError {
+            status,
+            message: message.into(),
+        }
+    }
+}
+
+// This is the one place that builds error answers.
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+// Any other error is a 500. The details stay in your log.
+impl<E: std::error::Error> From<E> for AppError {
+    fn from(error: E) -> Self {
+        eprintln!("{error}");
+        AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+    }
+}
+
+#[derive(Serialize)]
+struct Note {
+    id: u64,
+    title: &'static str,
+}
+
+async fn read_note(Path(id): Path<String>) -> Result<Json<Note>, AppError> {
+    // `parse` alone would accept "+1".
+    let digits = id.chars().all(|c| c.is_ascii_digit());
+    let Some(id) = id.parse::<u64>().ok().filter(|_| digits) else {
+        let message = "id must be a whole number";
+        return Err(AppError::new(StatusCode::BAD_REQUEST, message));
+    };
+    if id != 1 {
+        return Err(AppError::new(StatusCode::NOT_FOUND, "Note not found"));
+    }
+    Ok(Json(Note {
+        id,
+        title: "Buy milk",
+    }))
+}
+
+async fn boom() -> AppError {
+    std::io::Error::other("database password is wrong").into()
+}
+
+async fn not_found() -> AppError {
+    AppError::new(StatusCode::NOT_FOUND, "Not Found")
+}
+
+// A panic becomes a 500 too.
+fn handle_panic(_: Box<dyn Any + Send>) -> Response {
+    AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
+}
+
+#[tokio::main]
+async fn main() {
+    let app = Router::new()
+        .route("/notes/{id}", get(read_note))
+        .route("/boom", get(boom))
+        .fallback(not_found) // any path with no route
+        .method_not_allowed_fallback(not_found)
+        .layer(CatchPanicLayer::custom(handle_panic));
+
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .expect("could not listen on the port");
+    println!("Server listening on port {port}");
+    axum::serve(listener, app)
+        .await
+        .expect("the server stopped");
+}
+```
+
+</Code>
+
 ## 3. Run it
 
 <Code node>
@@ -266,6 +381,14 @@ python main.py
 
 ```bash
 go run .
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo run
 ```
 
 </Code>
