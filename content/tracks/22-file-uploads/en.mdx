@@ -58,6 +58,18 @@ The standard library already reads multipart bodies. `google/uuid` makes the ran
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo add axum@0.8 --features multipart
+cargo add tokio@1.55 --features fs
+cargo add uuid@1.30 --features v4
+```
+
+Axum's `multipart` feature reads the body, and `uuid` makes the random names.
+
+</Code>
+
 Add `uploads/` to `.gitignore` and `.dockerignore`.
 
 ### 2. Add columns for the attachment
@@ -299,6 +311,127 @@ Add both routes inside `notesRouter`, which already has `requireLogin` around it
 ```go
 router.Handle("POST "+prefix+"/{id}/attachment", route(uploadAttachment))
 router.Handle("GET "+prefix+"/{id}/attachment", route(downloadAttachment))
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: these use lines change or are new
+use axum::extract::multipart::{Multipart, MultipartRejection};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, LINK, RETRY_AFTER};
+use uuid::Uuid;
+
+// src/app.rs: add above admin_users
+const MAX_UPLOAD: usize = 2 * 1024 * 1024;
+
+// The file types that are accepted, and the extension each one is saved with.
+fn extension_for(mime_type: &str) -> Option<&'static str> {
+    match mime_type {
+        "image/png" => Some(".png"),
+        "image/jpeg" => Some(".jpg"),
+        "application/pdf" => Some(".pdf"),
+        _ => None,
+    }
+}
+
+#[derive(Serialize)]
+struct AttachmentAnswer {
+    id: i32,
+    attachment: bool,
+}
+
+fn too_large() -> AppError {
+    AppError::new(StatusCode::PAYLOAD_TOO_LARGE, "File is larger than 2 MB")
+}
+
+async fn upload_attachment(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    Path(id): Path<String>,
+    form: Result<Multipart, MultipartRejection>,
+) -> Result<(StatusCode, Json<AttachmentAnswer>), AppError> {
+    let id = parse_id(&id)?;
+    let missing = || bad_request("file is required");
+    let mut form = form.map_err(|_| missing())?;
+    while let Some(field) = form.next_field().await.map_err(|_| missing())? {
+        if field.name() != Some("file") {
+            continue;
+        }
+        let mime_type = field.content_type().unwrap_or("").to_string();
+        let Some(extension) = extension_for(&mime_type) else {
+            let message = "Only PNG, JPEG or PDF files are allowed";
+            return Err(AppError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, message));
+        };
+        let data = field.bytes().await.map_err(|error| {
+            if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                too_large()
+            } else {
+                missing()
+            }
+        })?;
+        if data.len() > MAX_UPLOAD {
+            return Err(too_large());
+        }
+
+        tokio::fs::create_dir_all("uploads").await?;
+        let path = format!("uploads/{}{extension}", Uuid::new_v4());
+        tokio::fs::write(&path, &data).await?;
+        let updated: Option<i32> = sqlx::query_scalar(
+            "update notes set attachment_path = $1, attachment_type = $2 where id = $3 and user_id = $4 returning id",
+        )
+        .bind(&path)
+        .bind(&mime_type)
+        .bind(id)
+        .bind(user_id)
+        .fetch_optional(&state.pool)
+        .await?;
+        if updated.is_none() {
+            tokio::fs::remove_file(&path).await?;
+            return Err(AppError::new(StatusCode::NOT_FOUND, "Note not found"));
+        }
+        let answer = AttachmentAnswer {
+            id,
+            attachment: true,
+        };
+        return Ok((StatusCode::CREATED, Json(answer)));
+    }
+    Err(missing())
+}
+
+async fn download_attachment(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    Path(id): Path<String>,
+) -> Result<Response, AppError> {
+    let id = parse_id(&id)?;
+    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "select attachment_path, attachment_type from notes where id = $1 and user_id = $2",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some((Some(path), Some(mime_type))) = row else {
+        return Err(AppError::new(StatusCode::NOT_FOUND, "No attachment"));
+    };
+    let data = tokio::fs::read(path).await?;
+    Ok(([(CONTENT_TYPE, mime_type)], data).into_response())
+}
+```
+
+Add both routes inside `notes_router`, above `method_not_allowed_fallback`, so `require_login` covers them:
+
+```rust
+.route(
+    &format!("{one}/attachment"),
+    // Axum stops bodies at 2 MB. Allow more here, so a bigger file gets our own 413.
+    get(download_attachment)
+        .post(upload_attachment)
+        .layer(DefaultBodyLimit::max(10 * 1024 * 1024)),
+)
 ```
 
 </Code>
