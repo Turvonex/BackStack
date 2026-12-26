@@ -233,6 +233,12 @@ async fn create_note(
         Ok(body) if body.is_object() => body,
         _ => return Err((StatusCode::BAD_REQUEST, "invalid JSON body")),
     };
+    // A missing title is "". A title that is not text is refused.
+    let title = match &body["title"] {
+        Value::Null => "",
+        Value::String(title) => title,
+        _ => return Err((StatusCode::BAD_REQUEST, "invalid JSON body")),
+    };
     let client = headers
         .get("X-Client")
         .and_then(|value| value.to_str().ok());
@@ -242,7 +248,7 @@ async fn create_note(
         id,
         tag: query.get("tag").cloned().unwrap_or_default(),
         client: client.unwrap_or_default().to_string(),
-        title: body["title"].as_str().unwrap_or_default().to_string(),
+        title: title.to_string(),
     }))
 }
 

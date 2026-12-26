@@ -279,7 +279,9 @@ async fn read_note(
     Extension(current): Extension<User>,
     Path(id): Path<String>,
 ) -> Result<Json<Note>, AppError> {
-    let Some(id) = id.parse::<i32>().ok().filter(|id| *id > 0) else {
+    // `parse` alone would accept "+1".
+    let digits = id.chars().all(|c| c.is_ascii_digit());
+    let Some(id) = id.parse::<i32>().ok().filter(|id| digits && *id > 0) else {
         let message = "id must be a whole number from 1 to 2147483647";
         return Err(AppError::new(StatusCode::BAD_REQUEST, message));
     };
