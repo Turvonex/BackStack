@@ -44,7 +44,7 @@
   "track.rustBlurb": "For people who already know one language.",
   "rustSetup.title": "Rust setup",
   "rustSetup.note": "These lessons cover basics you already know. Set up Rust below, then skip ahead with Skip lessons I know.",
-  "rustSetup.nodeShown": "The code in these lessons is shown in Node.js.",
+  "rustSetup.nodeShown": "These lessons are shown as the Node.js track. You do not need to install Node.",
   "rustSetup.install": "Install Rust with rustup from rustup.rs, and add the rust-analyzer extension to VS Code.",
   "rustSetup.create": "Create a project and run it:",
   "rustSetup.expected": "The last line it prints is Hello, world!",
