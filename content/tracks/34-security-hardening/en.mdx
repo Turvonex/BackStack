@@ -388,7 +388,7 @@ use axum::http::header::CONTENT_TYPE;
 // src/app.rs: near read_body
 const MAX_JSON: usize = 100_000;
 
-fn too_large() -> AppError {
+fn body_too_large() -> AppError {
     AppError::new(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large")
 }
 
@@ -400,7 +400,7 @@ async fn json_too_large(response: Response) -> Response {
         .get(CONTENT_TYPE)
         .is_some_and(|value| value == "application/json");
     if response.status() == StatusCode::PAYLOAD_TOO_LARGE && !ours {
-        return too_large().into_response();
+        return body_too_large().into_response();
     }
     response
 }
@@ -410,7 +410,7 @@ In `read_body`, add this arm just above the `_ =>` arm:
 
 ```rust
 Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-    return Err(too_large());
+    return Err(body_too_large());
 }
 ```
 
