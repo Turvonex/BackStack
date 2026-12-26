@@ -73,6 +73,29 @@ return settings{port: readPort(), databaseURL: required("DATABASE_URL"), redisUR
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo add reqwest@0.13 --features json
+```
+
+`reqwest` is Rust's usual HTTP client; its first build takes a few minutes.
+
+```rust
+// src/config.rs: add to the Settings struct
+pub service_url: String,
+
+// src/config.rs: in load_config, add this above Settings and add service_url inside it
+let service_url = match std::env::var("SERVICE_URL") {
+    Ok(value) if !value.is_empty() => value,
+    _ => "https://httpbin.org/anything".to_string(),
+};
+```
+
+A route reads `state.config` again, so delete the `#[allow(dead_code)]` line in `AppState`.
+
+</Code>
+
 ### 2. Write a careful caller
 
 Three attempts. A `5xx` answer or a network error (including the timeout) is retried after 400 ms, then 800 ms. Any other error answer is not retried.
@@ -190,6 +213,66 @@ func callService(ctx context.Context, value any) (serviceAnswer, error) {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app.rs: add above admin_users
+#[derive(Default, Deserialize)]
+struct ServiceAnswer {
+    #[serde(default)]
+    json: EchoedNote,
+}
+
+#[derive(Default, Deserialize)]
+struct EchoedNote {
+    #[serde(default)]
+    text: String,
+}
+
+// try_service makes one attempt. A status of 300 or more comes back without a body.
+async fn try_service(
+    client: &reqwest::Client,
+    url: &str,
+    note: &Note,
+) -> Result<(u16, ServiceAnswer), reqwest::Error> {
+    // the 3 seconds cover the whole attempt, reading the answer included
+    let request = client.post(url).timeout(Duration::from_secs(3));
+    let response = request.json(note).send().await?;
+    let status = response.status().as_u16();
+    if status >= 300 {
+        return Ok((status, ServiceAnswer::default()));
+    }
+    Ok((status, response.json().await?))
+}
+
+async fn call_service(url: &str, note: &Note) -> Result<ServiceAnswer, AppError> {
+    let client = reqwest::Client::new();
+    for attempt in 1..=3 {
+        match try_service(&client, url, note).await {
+            Err(error) => println!("Service failed: {error:?} (attempt {attempt})"),
+            Ok((status, _)) if status >= 500 => {
+                println!("Service answered {status} (attempt {attempt})")
+            }
+            Ok((status, _)) if status >= 300 => {
+                let message = "Service rejected the request";
+                return Err(AppError::new(StatusCode::BAD_GATEWAY, message));
+            }
+            Ok((_, answer)) => return Ok(answer),
+        }
+        if attempt < 3 {
+            // 400 ms, then 800 ms
+            tokio::time::sleep(Duration::from_millis(200 << attempt)).await;
+        }
+    }
+    let message = "Service unavailable";
+    Err(AppError::new(StatusCode::BAD_GATEWAY, message))
+}
+```
+
+`timeout` on the request gives each attempt its own 3 seconds.
+
+</Code>
+
 ### 3. Add the route
 
 It reads the note through the T20 cache helper, sends it, and shows what came back.
@@ -255,6 +338,44 @@ router.Handle("POST "+prefix+"/{id}/publish", route(publishNote))
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app.rs: add below call_service
+#[derive(Serialize)]
+struct PublishedAnswer {
+    published: bool,
+    #[serde(rename = "receivedText")]
+    received_text: String,
+}
+
+async fn publish_note(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    Path(id): Path<String>,
+) -> Result<Json<PublishedAnswer>, AppError> {
+    let id = parse_id(&id)?;
+    let (row, _) = find_note(&state, user_id, id).await?;
+    let note = Note {
+        id: row.id,
+        text: row.text,
+    };
+    let answer = call_service(&state.config.service_url, &note).await?;
+    Ok(Json(PublishedAnswer {
+        published: true,
+        received_text: answer.json.text,
+    }))
+}
+```
+
+In `notes_router`, add the route above `method_not_allowed_fallback`:
+
+```rust
+.route(&format!("{one}/publish"), post(publish_note))
+```
+
+</Code>
+
 `httpbin.org/anything` sends your JSON back under `json`, which is why the route reads `answer.json.text`.
 
 ## Check it works
@@ -307,6 +428,20 @@ PowerShell:
 
 ```powershell
 $env:SERVICE_URL = "https://httpbin.org/status/503"; go run .
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+SERVICE_URL=https://httpbin.org/status/503 cargo run
+```
+
+PowerShell:
+
+```powershell
+$env:SERVICE_URL = "https://httpbin.org/status/503"; cargo run
 ```
 
 </Code>
