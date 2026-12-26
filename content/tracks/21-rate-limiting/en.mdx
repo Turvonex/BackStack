@@ -127,6 +127,40 @@ var authLimit = rateLimit("auth", 5)
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app.rs: these use lines change
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use axum::http::header::{AUTHORIZATION, LINK, RETRY_AFTER};
+
+// src/app.rs: add above signup
+// rate_limit allows each address `limit` requests a minute, counted under `name`.
+async fn rate_limit(
+    State((state, name, limit)): State<(AppState, &'static str, i64)>,
+    request: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let key = format!("rl:{name}:{}:{}", client_ip(&request), seconds / 60);
+    let mut cache = state.cache.clone();
+    let count: i64 = cache.incr(&key, 1).await?;
+    if count == 1 {
+        let _: () = cache.expire(&key, 60).await?;
+    }
+    if count > limit {
+        let wait = (60 - seconds % 60).to_string();
+        let error = AppError::new(StatusCode::TOO_MANY_REQUESTS, "Too many requests");
+        return Ok(([(RETRY_AFTER, wait)], error).into_response());
+    }
+    Ok(next.run(request).await)
+}
+```
+
+`client_ip` comes in step 4.
+
+</Code>
+
 ### 3. Put it in front of the two routes
 
 <Code node>
@@ -178,6 +212,19 @@ mux.Handle("POST /login", authLimit(route(login)))
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app.rs: in new_app, add above Router::new()
+let auth_limit = middleware::from_fn_with_state((state.clone(), "auth", 5), rate_limit);
+
+// and replace the signup and login lines
+.route("/signup", post(signup).route_layer(auth_limit.clone()))
+.route("/login", post(login).route_layer(auth_limit))
+```
+
+</Code>
+
 ### 4. Trust Render's proxy
 
 On Render, every request arrives through Render's proxy, so the address your app sees is the proxy's, and all visitors would share one limit. The proxy adds the visitor's real address at the **end** of the `X-Forwarded-For` header. Anything before it was written by the client and can be faked, so only the last entry counts. In Node, `trust proxy` set to `1` means exactly that. In Python, `client_ip` (step 2) reads the last entry itself, and the uvicorn options below let FastAPI see that the original request used `https`.
@@ -185,6 +232,12 @@ On Render, every request arrives through Render's proxy, so the address your app
 <Only go>
 
 Go's `net/http` has no proxy setting, so `clientIP` below reads the last entry itself and you start the server as before.
+
+</Only>
+
+<Only rust>
+
+Axum has no proxy setting either, so `client_ip` below reads the last entry itself. `main` hands it the direct caller's address through `ConnectInfo`.
 
 </Only>
 
@@ -227,6 +280,37 @@ func clientIP(r *http.Request) string {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app.rs: add "use std::net::SocketAddr;" and ConnectInfo to the use lines,
+// then add this above rate_limit
+// client_ip is the address that Render's proxy added last, or else the direct caller.
+fn client_ip(request: &Request) -> String {
+    let headers = request.headers().get_all("x-forwarded-for");
+    let forwarded: Vec<&str> = headers.iter().filter_map(|value| value.to_str().ok()).collect();
+    let forwarded = forwarded.join(",");
+    if !forwarded.is_empty() {
+        return forwarded.rsplit(',').next().unwrap_or("").trim().to_string();
+    }
+    match request.extensions().get::<ConnectInfo<SocketAddr>>() {
+        Some(ConnectInfo(address)) => address.ip().to_string(),
+        // the tests send requests without a connection
+        None => "unknown".to_string(),
+    }
+}
+
+// src/main.rs: add "use std::net::SocketAddr;", and the axum::serve lines become
+let app = new_app(AppState { pool, config, cache });
+// ConnectInfo lets a handler see the address of whoever connected.
+let service = app.into_make_service_with_connect_info::<SocketAddr>();
+axum::serve(listener, service)
+    .await
+    .expect("the server stopped");
+```
+
+</Code>
+
 ### 5. Keep the tests under the limit
 
 The tests sign up and log in many times. The T20 `flushDb()` / `flushdb()` before each test already resets the counters, so each test starts at zero.
@@ -234,6 +318,12 @@ The tests sign up and log in many times. The T20 `flushDb()` / `flushdb()` befor
 <Only go>
 
 In Go, that is the `FlushDB` call in `cleanTables`.
+
+</Only>
+
+<Only rust>
+
+In Rust, that is the `FLUSHDB` call in `clean_tables`.
 
 </Only>
 
