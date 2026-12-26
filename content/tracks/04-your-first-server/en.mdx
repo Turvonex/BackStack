@@ -71,6 +71,16 @@ go mod init health-server
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo init
+cargo add axum@0.8 serde_json@1.0
+cargo add tokio@1.55 --features macros,rt-multi-thread,net
+```
+
+</Code>
+
 <Only ts>
 
 `@types/express` only helps your editor understand Express. It does not change how the server runs. Copy `tsconfig.json` from your `hello` folder into this folder too.
@@ -92,6 +102,12 @@ FastAPI is the framework. Uvicorn is the program that listens on the network and
 <Only go>
 
 Go needs no framework: `net/http` in the standard library is enough, so there is nothing to install.
+
+</Only>
+
+<Only rust>
+
+`cargo init` makes the project, and `cargo add` downloads a **crate** (a library). Axum is the web framework, and Tokio runs your `async` code.
 
 </Only>
 
@@ -181,6 +197,34 @@ func main() {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/main.rs
+use axum::{Json, Router, routing::get};
+use serde_json::{Value, json};
+
+async fn health() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+#[tokio::main]
+async fn main() {
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let app = Router::new().route("/health", get(health));
+
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .expect("could not listen on the port");
+    println!("Server listening on port {port}");
+    axum::serve(listener, app)
+        .await
+        .expect("the server stopped");
+}
+```
+
+</Code>
+
 Read it from the top.
 
 <Only node>
@@ -213,6 +257,15 @@ Read it from the top.
 
 </Only>
 
+<Only rust>
+
+1. `Router::new().route("/health", get(health))` is a **route**: a `GET` for `/health` runs `health`. Any path without a route answers `404`.
+2. `health` returns `Json(...)`, which is sent with status 200 and the right `Content-Type` header.
+3. `std::env::var("PORT")` reads the **environment variable** called `PORT`, a setting that lives outside your code. `"3000"` is used if it is not set.
+4. `TcpListener::bind` takes the port, and `axum::serve` answers requests until you stop it.
+
+</Only>
+
 ## Run it
 
 <Code node>
@@ -239,6 +292,14 @@ go run .
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo run
+```
+
+</Code>
+
 <Only node>
 
 The terminal prints `Server listening on port 3000` and then waits. That is correct: a server keeps running until you stop it.
@@ -254,6 +315,12 @@ Uvicorn prints a few lines, including `Uvicorn running on http://0.0.0.0:3000`, 
 <Only go>
 
 The terminal prints `Server listening on port 3000` and then waits. The first `go run` takes a few seconds while Go builds.
+
+</Only>
+
+<Only rust>
+
+The first `cargo run` compiles every crate, so it takes a few minutes; later runs are much faster. Then it prints `Server listening on port 3000` and waits.
 
 </Only>
 
@@ -328,6 +395,14 @@ PORT=4000 go run .
 
 </Code>
 
+<Code rust>
+
+```bash
+PORT=4000 cargo run
+```
+
+</Code>
+
 On Windows PowerShell:
 
 <Code node>
@@ -353,6 +428,15 @@ python main.py
 ```powershell
 $env:PORT = "4000"
 go run .
+```
+
+</Code>
+
+<Code rust>
+
+```powershell
+$env:PORT = "4000"
+cargo run
 ```
 
 </Code>
