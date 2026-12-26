@@ -63,6 +63,28 @@ const goStarter = [
   '',
 ].join("\n");
 
+const rustStarter = [
+  '// Needs: cargo add axum@0.8 && cargo add tokio@1 --features full',
+  'use axum::{Router, routing::get};',
+  '',
+  'async fn health() {',
+  '    // TODO: answer 200 with the JSON {"status":"ok"}',
+  '}',
+  '',
+  '#[tokio::main]',
+  'async fn main() {',
+  '    let app = Router::new().route("/health", get(health));',
+  '',
+  '    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());',
+  '    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))',
+  '        .await',
+  '        .expect("could not use the port");',
+  '    println!("Server listening on port {port}");',
+  '    axum::serve(listener, app).await.expect("the server failed");',
+  '}',
+  '',
+].join("\n");
+
 export const healthCheck: Challenge = {
   slug: "01-health-check",
   version: 1,
@@ -72,7 +94,7 @@ export const healthCheck: Challenge = {
   summary:
     'Build a server with one route. GET /health answers 200 with {"status":"ok"}, and any other path answers 404. Your server must read its port from the PORT environment variable.',
   needsDatabase: false,
-  starter: { node: nodeStarter, python: pythonStarter, go: goStarter },
+  starter: { node: nodeStarter, python: pythonStarter, go: goStarter, rust: rustStarter },
   steps: [
     {
       kind: "http",

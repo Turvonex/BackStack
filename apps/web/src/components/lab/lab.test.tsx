@@ -107,7 +107,7 @@ describe("stepLine", () => {
 });
 
 describe("ChallengeStatement", () => {
-  const render = (slug: string, track: "node" | "python" | "go" | null = null, passedAt: string | null = null) =>
+  const render = (slug: string, track: "node" | "python" | "go" | "rust" | null = null, passedAt: string | null = null) =>
     renderToStaticMarkup(<ChallengeStatement lang="en" challenge={ch(slug)} track={track} passedAt={passedAt} deviceName={null} initialRun={null} initialNow={Date.now()} />);
 
   it("01 shows the steps, the command and starter code, and no Lab database box", () => {
@@ -129,9 +129,17 @@ describe("ChallengeStatement", () => {
     expect(none.indexOf("app.get(")).toBeLessThan(none.indexOf("@app.get("));
     expect(none).not.toContain("<details");
   });
-  it("shows no Rust starter until a challenge has one", () => {
-    for (const track of ["node", null] as const) {
-      expect(render("01-health-check", track)).not.toContain("Rust");
+  it("a Rust learner sees the Rust starter first, with the others folded away in track order", () => {
+    for (const slug of ["01-health-check", "02-echo-json"]) {
+      const html = render(slug, "rust");
+      const folded = html.indexOf("<details");
+      const rust = html.indexOf("axum::serve(");
+      expect(rust, slug).toBeGreaterThan(-1);
+      expect(rust, slug).toBeLessThan(folded);
+      const [node, python, go] = ["app.get(", "@app.get(", "HandleFunc("].map((code) => html.indexOf(code));
+      expect(node, slug).toBeGreaterThan(folded);
+      expect(node!, slug).toBeLessThan(python!);
+      expect(python!, slug).toBeLessThan(go!);
     }
   });
   it("a Go learner sees the Go starter first, with Node and Python folded away", () => {

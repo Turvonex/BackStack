@@ -79,6 +79,38 @@ const goStarter = [
   '',
 ].join("\n");
 
+const rustStarter = [
+  '// Needs: cargo add axum@0.8 serde_json@1 && cargo add tokio@1 --features full',
+  'use axum::{',
+  '    Json, Router,',
+  '    routing::{get, post},',
+  '};',
+  'use serde_json::{Value, json};',
+  '',
+  'async fn health() -> Json<Value> {',
+  '    Json(json!({ "status": "ok" }))',
+  '}',
+  '',
+  'async fn echo(Json(body): Json<Value>) {',
+  '    // TODO: send back the JSON body you received',
+  '}',
+  '',
+  '#[tokio::main]',
+  'async fn main() {',
+  '    let app = Router::new()',
+  '        .route("/health", get(health))',
+  '        .route("/echo", post(echo));',
+  '',
+  '    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());',
+  '    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))',
+  '        .await',
+  '        .expect("could not use the port");',
+  '    println!("Server listening on port {port}");',
+  '    axum::serve(listener, app).await.expect("the server failed");',
+  '}',
+  '',
+].join("\n");
+
 export const echoJson: Challenge = {
   slug: "02-echo-json",
   version: 1,
@@ -88,7 +120,7 @@ export const echoJson: Challenge = {
   summary:
     "Read a JSON body and send it straight back. POST /echo answers 200 with exactly the JSON it was given, including lists and nested objects. GET /health must keep working.",
   needsDatabase: false,
-  starter: { node: nodeStarter, python: pythonStarter, go: goStarter },
+  starter: { node: nodeStarter, python: pythonStarter, go: goStarter, rust: rustStarter },
   steps: [
     {
       kind: "http",

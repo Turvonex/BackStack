@@ -9,7 +9,7 @@ import { prepareLabDb, sqlTransport } from "./labDb.ts";
 import { ensureLocalDb } from "./testDb.ts";
 
 const challengesDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "challenges");
-const solution = (slug: string, lang: "node" | "python" | "go") => path.join(challengesDir, "solutions", slug, lang);
+const solution = (slug: string, lang: "node" | "python" | "go" | "rust") => path.join(challengesDir, "solutions", slug, lang);
 const broken = (file: string) => path.join(challengesDir, "test", "broken", file).replace(/\\/g, "/");
 
 /** A real Python with fastapi and uvicorn, or undefined. The Windows Store stub fails the import, so it counts as "none". */
@@ -33,13 +33,21 @@ const goInDocker = !goOnPath && process.env.BACKSTACK_GO_DOCKER === "1";
 const goIt = goOnPath || goInDocker ? it : it.skip;
 const goSkipNote = "(skipped: no go on PATH, and BACKSTACK_GO_DOCKER is not 1)";
 
+const cargoOnPath = spawnSync("cargo", ["--version"], { stdio: "ignore", timeout: 15000 }).status === 0;
+const rustInDocker = !cargoOnPath && process.env.BACKSTACK_RUST_DOCKER === "1";
+const rustIt = cargoOnPath || rustInDocker ? it : it.skip;
+const rustSkipNote = "(skipped: no cargo on PATH, and BACKSTACK_RUST_DOCKER is not 1)";
+
 type Launch = { command: string; timeoutMs?: number; cleanup?: () => void };
+
+/** A server in a container reaches this machine's Postgres under another name. */
+const fromContainer = (url: string | undefined) => url?.replace(/@(localhost|127\.0\.0\.1)(?=[:/])/, "@host.docker.internal");
 
 /** How to start a Go solution: the local go, or the same command in a container that reaches this machine's Postgres. */
 function goLaunch(dir: string, port: number, env: Record<string, string>): Launch {
   if (!goInDocker) return { command: "go run .", timeoutMs: 180000 };
   const name = `bs-go-${port}`;
-  const database = env.DATABASE_URL?.replace(/@(localhost|127\.0\.0\.1)(?=[:/])/, "@host.docker.internal");
+  const database = fromContainer(env.DATABASE_URL);
   return {
     command: [
       `docker run --rm --name ${name} -p ${port}:${port} -e PORT=${port}`,
@@ -48,6 +56,23 @@ function goLaunch(dir: string, port: number, env: Record<string, string>): Launc
     ].join(" "),
     timeoutMs: 180000,
     // Killing the docker command does not always stop the container.
+    cleanup: () => void spawnSync("docker", ["rm", "-f", name], { stdio: "ignore", timeout: 30000 }),
+  };
+}
+
+/** Like goLaunch, for Rust. A fresh build takes minutes, so each solution keeps its own target volume. */
+function rustLaunch(dir: string, port: number, env: Record<string, string>): Launch {
+  if (!rustInDocker) return { command: "cargo run", timeoutMs: 300000 };
+  const name = `bs-rust-${port}`;
+  const database = fromContainer(env.DATABASE_URL);
+  const target = `bs-cargo-target-t2-${path.basename(path.dirname(dir))}`;
+  return {
+    command: [
+      `docker run --rm --name ${name} -p ${port}:${port} -e PORT=${port}`,
+      database ? `-e DATABASE_URL="${database}"` : "",
+      `-v "${dir}:/app" -v bs-cargo-registry:/usr/local/cargo/registry -v ${target}:/app/target -w /app rust:1-slim cargo run`,
+    ].join(" "),
+    timeoutMs: 300000,
     cleanup: () => void spawnSync("docker", ["rm", "-f", name], { stdio: "ignore", timeout: 30000 }),
   };
 }
@@ -108,6 +133,13 @@ describe("reference solutions pass", () => {
       expect(failing(r)).toBeUndefined();
       expect(r.passed).toBe(true);
     }, 240000);
+
+    rustIt(`${slug} (Rust) ${cargoOnPath || rustInDocker ? "" : rustSkipNote}`, async () => {
+      const dir = solution(slug, "rust");
+      const r = await check(slug, (port, env) => rustLaunch(dir, port, env), dir);
+      expect(failing(r)).toBeUndefined();
+      expect(r.passed).toBe(true);
+    }, 360000);
   }
 });
 
