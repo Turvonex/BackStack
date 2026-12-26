@@ -438,6 +438,156 @@ func listNotes(w http.ResponseWriter, r *http.Request) error {
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo add base64@0.22
+```
+
+```rust
+// src/app.rs: add these to the use lines (they replace the ones for Path and PgPool)
+use std::collections::HashMap;
+use axum::extract::{Path, Query, Request, State};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use sqlx::{PgPool, Postgres, QueryBuilder};
+```
+
+```rust
+// src/app.rs: add these near your other types and helper functions
+#[derive(sqlx::FromRow)]
+struct ListedRow {
+    id: i32,
+    text: String,
+    created_us: i64,
+}
+
+// The names are short on purpose: the cursor is {"t":...,"i":...}.
+#[derive(Serialize)]
+struct CursorData {
+    t: i64,
+    i: i32,
+}
+
+#[derive(Serialize)]
+struct NotesPage {
+    items: Vec<Note>,
+    next: Option<String>,
+}
+
+const MAX_CURSOR_TIME: i64 = 4_102_444_800_000_000; // the year 2100, in microseconds
+
+fn escape_like(text: &str) -> String {
+    text.replace('\\', r"\\")
+        .replace('%', r"\%")
+        .replace('_', r"\_")
+}
+
+fn encode_cursor(row: &ListedRow) -> Result<String, AppError> {
+    let data = CursorData {
+        t: row.created_us,
+        i: row.id,
+    };
+    Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&data)?))
+}
+
+fn read_cursor(cursor: &str) -> Option<CursorData> {
+    let text = URL_SAFE_NO_PAD.decode(cursor).ok()?;
+    let data: Value = serde_json::from_slice(&text).ok()?;
+    let t = data["t"].as_i64()?;
+    let i = i32::try_from(data["i"].as_i64()?).ok()?;
+    ((0..=MAX_CURSOR_TIME).contains(&t) && i >= 1).then_some(CursorData { t, i })
+}
+
+fn decode_cursor(cursor: &str) -> Result<CursorData, AppError> {
+    read_cursor(cursor).ok_or_else(|| bad_request("cursor is not valid"))
+}
+
+// find_notes_page reads one page of a user's notes, as the query string asks.
+async fn find_notes_page(
+    pool: &PgPool,
+    user_id: i32,
+    query: &HashMap<String, String>,
+) -> Result<(Vec<ListedRow>, Option<String>), AppError> {
+    let mut limit: usize = 20;
+    if let Some(text) = query.get("limit") {
+        limit = match text.parse() {
+            Ok(n @ 1..=50) => n,
+            _ => return Err(bad_request("limit: must be a whole number from 1 to 50")),
+        };
+    }
+    let sort = query.get("sort").map_or("created_at", String::as_str);
+    if sort != "created_at" && sort != "-created_at" {
+        return Err(bad_request("sort: must be created_at or -created_at"));
+    }
+    let descending = sort == "-created_at";
+
+    // push adds your own fixed SQL. push_bind adds a placeholder and keeps the value apart.
+    let mut sql = QueryBuilder::<Postgres>::new(
+        "select id, text, (extract(epoch from created_at) * 1000000)::bigint as created_us
+        from notes where user_id = ",
+    );
+    sql.push_bind(user_id);
+    if let Some(q) = query.get("q") {
+        check_length("q", q, 1, 100)?;
+        sql.push(" and text ilike '%' || ");
+        sql.push_bind(escape_like(q));
+        sql.push(" || '%'");
+    }
+    if let Some(cursor) = query.get("cursor") {
+        let after = decode_cursor(cursor)?;
+        sql.push(if descending {
+            " and (created_at, id) < "
+        } else {
+            " and (created_at, id) > "
+        });
+        sql.push("(timestamptz 'epoch' + ");
+        sql.push_bind(after.t);
+        sql.push("::bigint * interval '1 microsecond', ");
+        sql.push_bind(after.i);
+        sql.push(")");
+    }
+    sql.push(if descending {
+        " order by created_at desc, id desc limit "
+    } else {
+        " order by created_at, id limit "
+    });
+    sql.push_bind(limit as i64 + 1);
+    let mut rows: Vec<ListedRow> = sql.build_query_as().fetch_all(pool).await?;
+
+    let mut next = None;
+    if rows.len() > limit {
+        rows.truncate(limit);
+        next = rows.last().map(encode_cursor).transpose()?;
+    }
+    Ok((rows, next))
+}
+```
+
+Now replace the old `list_notes` handler (the one that ran `select id, text from notes where user_id = $1 order by id`) with:
+
+```rust
+// src/app.rs
+async fn list_notes(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<NotesPage>, AppError> {
+    let (rows, next) = find_notes_page(&state.pool, user_id, &query).await?;
+    // an empty page is [] in JSON, never null
+    let items = rows
+        .into_iter()
+        .map(|row| Note {
+            id: row.id,
+            text: row.text,
+        })
+        .collect();
+    Ok(Json(NotesPage { items, next }))
+}
+```
+
+</Code>
+
 ## What the code does
 
 <Only node>
@@ -468,6 +618,15 @@ func listNotes(w http.ResponseWriter, r *http.Request) error {
 2. **Cursors** use `base64.RawURLEncoding`, which is base64url without `=`. A missing number stays `nil` and is refused.
 3. **The SQL** is built from your own fixed pieces and numbered placeholders. Every value from the client goes into `params`.
 4. **`limit + 1`** shows whether there is a next page. `next` is a `*string`, so `nil` becomes `null`, and `items` starts as an empty slice, so it is never `null`.
+
+</Only>
+
+<Only rust>
+
+1. **`find_notes_page`** checks each parameter by hand. `query.get` returns `None` for a missing parameter and `""` for an empty one, so `?limit=` answers `400`.
+2. **Cursors** use `URL_SAFE_NO_PAD`, which is base64url without `=`. `read_cursor` returns `None` for anything wrong.
+3. **`QueryBuilder`** builds the SQL from your own fixed pieces with `push`. Every value from the client goes through `push_bind`, which adds a numbered placeholder.
+4. **`limit + 1`** shows whether there is a next page. `next` is an `Option`, so `None` becomes `null`, and an empty `Vec` becomes `[]`.
 
 </Only>
 
@@ -530,6 +689,19 @@ assert listed.json() == {"items": [{"id": 1, "text": "buy rice"}], "next": None}
 ```go
 // app_test.go
 check(t, list, 200, `{"items":[{"id":1,"text":"buy rice"}],"next":null}`)
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app_test.rs
+check(
+    &list,
+    200,
+    r#"{"items":[{"id":1,"text":"buy rice"}],"next":null}"#,
+);
 ```
 
 </Code>
@@ -632,6 +804,42 @@ func TestPagingReturnsEveryNoteOnceAndRejectsABadSort(t *testing.T) {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app_test.rs: add at the end
+#[tokio::test]
+async fn paging_returns_every_note_once_and_rejects_a_bad_sort() {
+    let pool = clean_tables().await;
+    let token = sign_up_and_log_in(&pool, "asha@example.com").await;
+    let texts = ["one", "two", "three", "four", "five"];
+    for text in texts {
+        let body = format!(r#"{{"text":"{text}"}}"#);
+        call(&pool, "POST", "/notes", &token, &body).await;
+    }
+
+    let mut seen = Vec::new();
+    let mut path = Some("/notes?limit=2".to_string());
+    while let Some(current) = path {
+        let response = call(&pool, "GET", &current, &token, "").await;
+        assert_eq!(response.status().as_u16(), 200);
+        let page: Value = serde_json::from_str(response.body()).unwrap();
+        for note in page["items"].as_array().unwrap() {
+            seen.push(note["text"].as_str().unwrap().to_string());
+        }
+        path = page["next"]
+            .as_str()
+            .map(|next| format!("/notes?limit=2&cursor={next}"));
+    }
+    assert_eq!(seen, texts);
+
+    let bad = call(&pool, "GET", "/notes?sort=password", &token, "").await;
+    assert_eq!(bad.status().as_u16(), 400);
+}
+```
+
+</Code>
+
 Run the tests. With real data you would also add an index to the database to keep this query fast when a user has many thousands of notes. That is a new migration file, like T9's `002`, and it is beyond this lesson.
 
 ## Try it
@@ -645,5 +853,11 @@ Run the tests. With real data you would also add an index to the database to kee
 <Only go>
 
 In Go, for exercise 3, print the result of `base64.RawURLEncoding.DecodeString("PASTE_NEXT_HERE")` as a `string`.
+
+</Only>
+
+<Only rust>
+
+In Rust, for exercise 3, add `println!("{}", String::from_utf8_lossy(&text));` in `read_cursor` after the decode line. Remove it afterwards.
 
 </Only>
