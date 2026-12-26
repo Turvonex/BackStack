@@ -122,6 +122,7 @@ cargo add serde@1.0 --features derive
 cargo add tokio@1.55 --features macros,rt-multi-thread,net
 cargo add sqlx@0.9 --no-default-features --features runtime-tokio,tls-rustls,postgres,derive
 cargo add tower-http@0.7 --features catch-panic
+cargo add serde_path_to_error@0.1
 ```
 
 </Code>
@@ -490,6 +491,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -549,26 +551,31 @@ fn bad_request(message: &str) -> AppError {
     AppError::new(StatusCode::BAD_REQUEST, message)
 }
 
-// read_body turns axum's reasons for refusing a body into our error answers.
-fn read_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, AppError> {
-    match body {
-        Ok(Json(value)) => Ok(value),
-        // Valid JSON, wrong types: the text names the field.
-        Err(JsonRejection::JsonDataError(error)) => {
-            let text = error.body_text();
-            let text = text
-                .strip_prefix("Failed to deserialize the JSON body into the target type: ")
-                .unwrap_or(&text);
-            let text = text
-                .rsplit_once(" at line ")
-                .map_or(text, |(start, _)| start);
-            Err(bad_request(text))
-        }
+// read_body reads a JSON object into T. Its errors name a field, never a value.
+fn read_body<T: DeserializeOwned>(body: Result<Json<Value>, JsonRejection>) -> Result<T, AppError> {
+    let mut fields = match body {
+        Ok(Json(Value::Object(fields))) => fields,
         Err(JsonRejection::MissingJsonContentType(_)) => {
-            Err(bad_request("Content-Type must be application/json"))
+            return Err(bad_request("Content-Type must be application/json"));
         }
-        Err(_) => Err(bad_request("Request body is not valid JSON")),
-    }
+        _ => return Err(bad_request("Request body is not valid JSON")),
+    };
+    // A null field counts as a missing one.
+    fields.retain(|_, value| !value.is_null());
+
+    let body = Value::Object(fields);
+    serde_path_to_error::deserialize(&body).map_err(|error| {
+        let field = error.path().to_string();
+        let kind = match body.get(&field) {
+            Some(Value::Number(_)) => "number",
+            Some(Value::Bool(_)) => "bool",
+            Some(Value::String(_)) => "string",
+            Some(Value::Array(_)) => "array",
+            Some(Value::Object(_)) => "object",
+            _ => return bad_request("Request body is not valid JSON"),
+        };
+        bad_request(&format!("{field}: wrong type, got {kind}"))
+    })
 }
 
 async fn health() -> Json<Value> {
@@ -584,9 +591,9 @@ async fn list_notes(State(state): State<AppState>) -> Result<Json<Vec<Note>>, Ap
 
 async fn create_note(
     State(state): State<AppState>,
-    body: Result<Json<CreateNote>, JsonRejection>,
+    body: Result<Json<Value>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Note>), AppError> {
-    let body = read_body(body)?;
+    let body: CreateNote = read_body(body)?;
     let text = body.text.trim();
     if !(1..=500).contains(&text.chars().count()) {
         return Err(bad_request("text: must be 1 to 500 characters"));
