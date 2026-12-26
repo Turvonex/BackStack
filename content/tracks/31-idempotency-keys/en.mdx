@@ -132,6 +132,51 @@ func replay(w http.ResponseWriter, saved *savedResponse, requestHash string) err
 
 </Code>
 
+<Code rust>
+
+`sqlx::types::Json` reads and writes a `jsonb` column, and needs sqlx's `json` feature.
+
+```bash
+cargo add sqlx@0.9 --features json
+```
+
+```rust
+// src/app.rs: near the other helpers
+#[derive(sqlx::FromRow)]
+struct SavedResponse {
+    request_hash: String,
+    status: i32,
+    body: sqlx::types::Json<Value>,
+}
+
+// find_saved returns None when this user has not used the key yet.
+async fn find_saved(
+    pool: &PgPool,
+    user_id: i32,
+    key: &str,
+) -> Result<Option<SavedResponse>, sqlx::Error> {
+    sqlx::query_as(
+        "select request_hash, status, body from idempotency_keys where user_id = $1 and key = $2",
+    )
+    .bind(user_id)
+    .bind(key)
+    .fetch_optional(pool)
+    .await
+}
+
+fn replay(saved: SavedResponse, request_hash: &str) -> Result<Response, AppError> {
+    if saved.request_hash != request_hash {
+        let message = "Idempotency-Key was already used for a different request";
+        return Err(AppError::new(StatusCode::UNPROCESSABLE_ENTITY, message));
+    }
+    let status = StatusCode::from_u16(saved.status.try_into()?)?;
+    let headers = [("Idempotent-Replay", "true")];
+    Ok((status, headers, Json(saved.body.0)).into_response())
+}
+```
+
+</Code>
+
 ### 3. Create the note and save the key together
 
 Add `createHash` to your `node:crypto` import and `DatabaseError` to your `pg` import (Node), or `import hashlib` (Python), if they aren't there yet. The note and the key are written in **one transaction** (T29). If two copies race, the second one's key insert hits the primary key, its transaction rolls back (so its note disappears too), and it replays the first one's answer.
@@ -139,6 +184,12 @@ Add `createHash` to your `node:crypto` import and `DatabaseError` to your `pg` i
 <Only go>
 
 In Go you need no new import: `hashToken` (T11) already returns a SHA-256 hash as hex text.
+
+</Only>
+
+<Only rust>
+
+In Rust, `hash_token` (T11) does the same, so no new crate is needed.
 
 </Only>
 
@@ -282,6 +333,73 @@ func createNote(version int) route {
 		writeJSON(w, http.StatusCreated, shown)
 		return nil
 	}
+}
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: add to the imports, if it isn't there yet
+use axum::http::HeaderMap;
+```
+
+Replace `create_note`:
+
+```rust
+async fn create_note(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    Extension(Version(version)): Extension<Version>,
+    headers: HeaderMap,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Response, AppError> {
+    let text = read_note_text(body)?;
+    let key = headers
+        .get("Idempotency-Key")
+        .and_then(|value| value.to_str().ok())
+        .filter(|key| !key.is_empty());
+    let request_hash = hash_token(&text);
+    if let Some(key) = key
+        && let Some(saved) = find_saved(&state.pool, user_id, key).await?
+    {
+        return replay(saved, &request_hash);
+    }
+
+    let mut tx = state.pool.begin().await?;
+    let row: NoteRow = sqlx::query_as(
+        "insert into notes (user_id, text) values ($1, $2) returning id, text, created_at",
+    )
+    .bind(user_id)
+    .bind(text)
+    .fetch_one(&mut *tx)
+    .await?;
+    let shown = serde_json::to_value(present(row, version))?;
+    if let Some(key) = key {
+        let inserted = sqlx::query(
+            "insert into idempotency_keys (user_id, key, request_hash, status, body) values ($1, $2, $3, 201, $4)",
+        )
+        .bind(user_id)
+        .bind(key)
+        .bind(&request_hash)
+        .bind(sqlx::types::Json(&shown))
+        .execute(&mut *tx)
+        .await;
+        match inserted {
+            // Another copy saved this key first: undo our note and replay its answer.
+            Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
+                tx.rollback().await?;
+                return match find_saved(&state.pool, user_id, key).await? {
+                    Some(saved) => replay(saved, &request_hash),
+                    None => Err(sqlx::Error::Database(error).into()),
+                };
+            }
+            other => other?,
+        };
+    }
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(shown)).into_response())
 }
 ```
 

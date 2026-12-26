@@ -207,6 +207,68 @@ Run it with `go run ./perf <command> asha@example.com`.
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/bin/perf.rs
+use std::error::Error;
+
+use sqlx::{Connection, PgConnection};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [command, email] = args.as_slice() else {
+        println!("Use: seed, explain or clean, then an email");
+        return Ok(());
+    };
+    dotenvy::dotenv().ok();
+    let mut conn = PgConnection::connect(&std::env::var("DATABASE_URL")?).await?;
+    match command.as_str() {
+        "seed" => {
+            let result = sqlx::query(
+                "insert into notes (user_id, text, created_at)
+                 select u.id, 'seed note ' || n, now() - n * interval '1 minute'
+                 from users u, generate_series(1, 100000) n
+                 where u.email = $1",
+            )
+            .bind(email)
+            .execute(&mut conn)
+            .await?;
+            sqlx::query("analyze notes").execute(&mut conn).await?;
+            println!("Inserted {} notes", result.rows_affected());
+        }
+        "explain" => {
+            let lines: Vec<String> = sqlx::query_scalar(
+                "explain analyze
+                 select id, text, created_at from notes
+                 where user_id = (select id from users where email = $1)
+                 order by created_at, id
+                 limit 21",
+            )
+            .bind(email)
+            .fetch_all(&mut conn)
+            .await?;
+            for line in lines {
+                println!("{line}");
+            }
+        }
+        "clean" => {
+            let result = sqlx::query("delete from notes where text like 'seed note %'")
+                .execute(&mut conn)
+                .await?;
+            println!("Deleted {} seed notes", result.rows_affected());
+        }
+        _ => println!("Use: seed, explain or clean, then an email"),
+    }
+    Ok(())
+}
+```
+
+Run it with `cargo run --bin perf -- <command> asha@example.com`.
+
+</Code>
+
 ### 2. Fill the table and look at the plan
 
 Use your own account's email. Run `seed`, then `explain`. The important lines look like this (your numbers will differ):
