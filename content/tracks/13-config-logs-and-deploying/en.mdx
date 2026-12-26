@@ -270,7 +270,7 @@ func main() {
 
 <Only rust>
 
-In Rust, `load_config` replaces the start-up checks in `main.rs`, and `app.rs` stays as it is. `tracing_subscriber::fmt::init()` makes `tracing::error!` lines appear in the terminal, and `main.rs` becomes:
+In Rust, `load_config` replaces the start-up checks in `main.rs`, and `app.rs` stays as it is. `tracing_subscriber::fmt::init()` shows `tracing` lines in the terminal, including a harmless warning that `sqlx` ignores `channel_binding` in a Neon URL, and `main.rs` becomes:
 
 ```rust
 // src/main.rs
@@ -469,7 +469,7 @@ In Go, the classic mistake is `log.Println(body)`.
 
 <Only rust>
 
-In Rust, the classic mistake is `println!("{body:?}")`.
+In Rust, the classic mistake is `println!("{body:?}")` before `read_body`, while `body` is still the raw JSON.
 
 </Only>
 
