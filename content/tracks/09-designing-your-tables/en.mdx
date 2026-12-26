@@ -224,9 +224,57 @@ func main() {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/bin/run-sql.rs
+use std::error::Error;
+
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
+
+#[tokio::main]
+async fn main() {
+    if let Err(error) = run().await {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), Box<dyn Error>> {
+    dotenvy::dotenv().ok();
+    let database_url = std::env::var("DATABASE_URL")
+        .map_err(|_| "DATABASE_URL is not set. Put it in your .env file.")?;
+    let file = std::env::args()
+        .nth(1)
+        .ok_or("Usage: cargo run --bin run-sql -- <file.sql>")?;
+    let sql = std::fs::read_to_string(&file)?;
+
+    let mut connection = PgConnection::connect(&database_url).await?;
+    // raw_sql runs every statement in the text. The SQL is your own file, not user input.
+    sqlx::raw_sql(AssertSqlSafe(sql))
+        .execute(&mut connection)
+        .await?;
+    connection.close().await?;
+    println!("Applied {file}");
+    Ok(())
+}
+```
+
+</Code>
+
 <Only go>
 
 In Go, the script gets its own folder, `run-sql`, because one folder can hold only one `main`. `conn.Exec` with no values sends the whole file at once.
+
+</Only>
+
+<Only rust>
+
+In Rust, run T8's `cargo init` and `cargo add` commands here, put the script in `src/bin/run-sql.rs`, and add this line under `[package]` in `Cargo.toml` so plain `cargo run` still starts your server. Cargo may warn that some crates are unused until your server uses them.
+
+```toml
+default-run = "notes-api"
+```
 
 </Only>
 
@@ -270,6 +318,14 @@ python run_sql.py schema.sql
 
 ```bash
 go run ./run-sql schema.sql
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo run --bin run-sql -- schema.sql
 ```
 
 </Code>
@@ -334,6 +390,14 @@ python run_sql.py 002_add_created_at.sql
 
 ```bash
 go run ./run-sql 002_add_created_at.sql
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo run --bin run-sql -- 002_add_created_at.sql
 ```
 
 </Code>
