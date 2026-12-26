@@ -75,7 +75,7 @@ const rustStarter = [
   'async fn main() {',
   '    let app = Router::new().route("/health", get(health));',
   '',
-  '    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());',
+  '    let port = std::env::var("PORT").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| "3000".to_string());',
   '    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))',
   '        .await',
   '        .expect("could not use the port");',

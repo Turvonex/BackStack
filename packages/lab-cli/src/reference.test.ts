@@ -65,7 +65,7 @@ function rustLaunch(dir: string, port: number, env: Record<string, string>): Lau
   if (!rustInDocker) return { command: "cargo run", timeoutMs: 300000 };
   const name = `bs-rust-${port}`;
   const database = fromContainer(env.DATABASE_URL);
-  const target = `bs-cargo-target-t2-${path.basename(path.dirname(dir))}`;
+  const target = `bs-cargo-target-lab-${path.basename(path.dirname(dir))}`;
   return {
     command: [
       `docker run --rm --name ${name} -p ${port}:${port} -e PORT=${port}`,
