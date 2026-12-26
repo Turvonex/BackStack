@@ -99,6 +99,33 @@ mux.Handle("GET /ready", route(ready))
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app.rs
+// Ready means that Postgres and Redis both answer within 2 seconds.
+async fn ready(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    let check = async {
+        sqlx::query("select 1").execute(&state.pool).await?;
+        let mut cache = state.cache.get_multiplexed_async_connection().await?;
+        redis::cmd("PING").exec_async(&mut cache).await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    match tokio::time::timeout(Duration::from_secs(2), check).await {
+        Ok(Ok(())) => Ok(Json(json!({ "status": "ready" }))),
+        _ => Err(AppError::new(StatusCode::SERVICE_UNAVAILABLE, "Not ready")),
+    }
+}
+```
+
+In `new_app`, add the route next to `/health`:
+
+```rust
+.route("/ready", get(ready))
+```
+
+</Code>
+
 ### 2. Shut down cleanly
 
 <Code node>
@@ -261,6 +288,103 @@ Your T18 `Dockerfile` already runs `CMD ["/app/server"]`, so the signal reaches 
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo add tokio@1.55 --features signal
+```
+
+Axum doesn't wait for WebSockets, so close those yourself:
+
+```rust
+// src/app.rs: near the socket helpers
+fn open_sockets() -> Vec<mpsc::Sender<Message>> {
+    SOCKETS
+        .lock()
+        .unwrap()
+        .values()
+        .flatten()
+        .cloned()
+        .collect()
+}
+
+// Tells every open WebSocket that the server is going away (code 1001).
+pub fn close_sockets() {
+    for sender in open_sockets() {
+        let frame = CloseFrame {
+            code: 1001,
+            reason: "Server is restarting".into(),
+        };
+        let _ = sender.try_send(Message::Close(Some(frame)));
+    }
+}
+
+// Waits until every socket's task has ended.
+pub async fn sockets_closed() {
+    for sender in open_sockets() {
+        sender.closed().await;
+    }
+}
+```
+
+```rust
+// src/main.rs: add to the imports (put the two names in your "use app::{...}" line)
+use std::time::Duration;
+
+use app::{close_sockets, sockets_closed};
+```
+
+```rust
+// src/main.rs: above main
+// Waits for Ctrl+C (SIGINT) or SIGTERM.
+async fn stop_signal() {
+    // SIGTERM exists on Linux and macOS, not on Windows
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate()).expect("could not listen for SIGTERM");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c()
+        .await
+        .expect("could not listen for Ctrl+C");
+}
+
+// Axum stops taking new connections when this returns, and then waits for
+// the requests in progress.
+async fn shut_down() {
+    stop_signal().await;
+    println!("Stopping: finishing requests in progress");
+    // a second Ctrl+C, or 10 seconds, ends the program at once
+    tokio::spawn(async {
+        tokio::select! {
+            () = stop_signal() => {}
+            () = tokio::time::sleep(Duration::from_secs(10)) => {
+                eprintln!("Requests still running after 10 s, exiting anyway");
+            }
+        }
+        std::process::exit(1);
+    });
+    close_sockets();
+}
+```
+
+In `main`, three changes. Add `.with_graceful_shutdown(shut_down())` to your `axum::serve(...)` call, before `.await`, and give `AppState` a copy of the pool (`pool: pool.clone()`). Then add this after the server's `.expect(...);` line:
+
+```rust
+sockets_closed().await;
+pool.close().await;
+println!("Shut down cleanly");
+```
+
+Your T18 `Dockerfile` already runs `CMD ["/app/server"]`, so the signal reaches your program directly, and `docker run` no longer needs `--init`.
+
+</Code>
+
 ### 3. A slow route to test with
 
 Add it for the check, and remove it afterwards:
@@ -306,6 +430,22 @@ mux.Handle("GET /slow", route(slow))
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app.rs
+async fn slow() -> Json<Value> {
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    Json(json!({ "status": "done" }))
+}
+```
+
+```rust
+.route("/slow", get(slow))
+```
+
+</Code>
+
 ## Check it works
 
 Start Redis and the server (on Windows, type `curl.exe`):
@@ -333,5 +473,11 @@ On Render, open your service's **Settings** and set **Health Check Path** to `/r
 <Only go>
 
 For item 1 in Go, there is no `npx` to try: compare with `docker kill`, which sends SIGKILL.
+
+</Only>
+
+<Only rust>
+
+For item 1 in Rust, there is no `npx` to try: compare with `docker kill`, which sends SIGKILL.
 
 </Only>
