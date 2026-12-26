@@ -155,6 +155,66 @@ router.Handle("POST "+prefix+"/{id}/pin", route(pinNote))
 
 </Code>
 
+<Code rust>
+
+`state.pool.begin()` starts a transaction and `tx.commit()` saves it; returning early drops `tx`, which rolls it back. Run every query on `&mut *tx`, not on the pool.
+
+```rust
+// src/app.rs: near the other types and handlers
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PinnedAnswer {
+    id: i32,
+    pinned: bool,
+    credits_left: i32,
+}
+
+async fn pin_note(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    Path(id): Path<String>,
+) -> Result<Json<PinnedAnswer>, AppError> {
+    let id = parse_id(&id)?;
+    let mut tx = state.pool.begin().await?;
+    let credits: i32 = sqlx::query_scalar("select credits from users where id = $1 for update")
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if credits < 1 {
+        let message = "Not enough credits";
+        return Err(AppError::new(StatusCode::PAYMENT_REQUIRED, message));
+    }
+    let id: i32 = sqlx::query_scalar(
+        "update notes set pinned = true where id = $1 and user_id = $2 returning id",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "Note not found"))?;
+    let credits_left: i32 = sqlx::query_scalar(
+        "update users set credits = credits - 1 where id = $1 returning credits",
+    )
+    .bind(user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(PinnedAnswer {
+        id,
+        pinned: true,
+        credits_left,
+    }))
+}
+```
+
+In `notes_router`, add the route below the other `.route(...)` lines, above the first `.route_layer(...)`, so it needs a token:
+
+```rust
+.route(&format!("{prefix}/{{id}}/pin"), post(pin_note))
+```
+
+</Code>
+
 `402 Payment Required` tells the client it is out of credits.
 
 ## Check it works
@@ -184,5 +244,11 @@ Try `POST /v2/notes/999/pin` as well. You get `404`, and the credits don't chang
 <Only go>
 
 For item 1 in Go, the pause is `tx.Exec(r.Context(), "select pg_sleep(1)")`.
+
+</Only>
+
+<Only rust>
+
+For item 1 in Rust, the pause is `sqlx::query("select pg_sleep(1)").execute(&mut *tx).await?;`.
 
 </Only>
