@@ -79,6 +79,22 @@ Then change every query that **writes** a note so it fills both columns. In the 
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app.rs: the query in create_note
+"insert into notes (user_id, text, body) values ($1, $2, $2) returning id, text, created_at"
+```
+
+```rust
+// src/app.rs: the query in update_note
+"update notes set text = $1, body = $1 where id = $2 and user_id = $3 returning id, text"
+```
+
+The `.bind()` calls stay the same: `$2`, used twice, is still one value.
+
+</Code>
+
 Commit, push, and let Render deploy (**deploy 1**).
 
 ### 2. Migrate: fill `body`, then read from it
@@ -101,6 +117,12 @@ Then change every query that **reads** a note to read `body`, named `text` so th
 <Only go>
 
 In Go these are the queries in `findNote` and `findNotesPage`, and the two `returning` clauses. `updateNote` reads two columns, so its query ends `returning id, body as text`.
+
+</Only>
+
+<Only rust>
+
+In Rust these are the queries in `find_note` and `find_notes_page`, and the two `returning` clauses. `update_note` reads two columns, so its query ends `returning id, body as text`.
 
 </Only>
 
@@ -146,6 +168,20 @@ Change the writes to fill only `body`:
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app.rs: the query in create_note
+"insert into notes (user_id, body) values ($1, $2) returning id, body as text, created_at"
+```
+
+```rust
+// src/app.rs: the query in update_note
+"update notes set body = $1 where id = $2 and user_id = $3 returning id, body as text"
+```
+
+</Code>
+
 Commit, push: **deploy 3**. Once it's live, nothing uses `text` any more. Create `migrations/015_notes_drop_text.sql` and run it:
 
 ```sql
@@ -157,6 +193,12 @@ Search your code for `text` in SQL (`grep -n "text" app.ts` / `main.py`) to make
 <Only go>
 
 In Go, that is `grep -n "text" app.go`.
+
+</Only>
+
+<Only rust>
+
+In Rust, that is `grep -n "text" src/app.rs`.
 
 </Only>
 
