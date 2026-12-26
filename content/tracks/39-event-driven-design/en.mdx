@@ -126,6 +126,60 @@ func deliverLocally(userID int, message []byte) {
 
 </Code>
 
+<Code rust>
+
+`json!` keeps fields in the order you write them (the `preserve_order` feature from T26), so `type` still comes before `note`.
+
+```rust
+// src/app.rs: replaces the T32 notify
+const EVENTS_CHANNEL: &str = "notes.events";
+
+#[derive(Deserialize)]
+struct NoteEvent {
+    #[serde(rename = "userId")]
+    user_id: i32,
+    message: Value,
+}
+
+// Publishes the event. Every copy of the API hears it, this one included.
+async fn notify(cache: &ConnectionManager, user_id: i32, message: &impl Serialize) {
+    let data = json!({ "userId": user_id, "message": message }).to_string();
+    let mut cache = cache.clone();
+    let publish = cache.publish::<_, _, ()>(EVENTS_CHANNEL, data);
+    // if Redis is down the note is still saved; only the live message is lost
+    match tokio::time::timeout(Duration::from_secs(1), publish).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::error!("Publish failed: {error}"),
+        Err(_) => tracing::error!("Publish failed: timed out"),
+    }
+}
+
+fn deliver_locally(user_id: i32, message: &str) {
+    if let Some(open) = SOCKETS.lock().unwrap().get(&user_id) {
+        for sender in open {
+            // a socket too far behind misses this one, so the others never wait
+            let _ = sender.try_send(Message::text(message));
+        }
+    }
+}
+```
+
+`notify` now needs the Redis connection and waits for it, so change the call in `create_note`:
+
+```rust
+notify(
+    &state.cache,
+    user_id,
+    &NoteMessage {
+        kind: "note.created",
+        note: &shown,
+    },
+)
+.await;
+```
+
+</Code>
+
 If Redis is down, the note is still created; only the live message is lost.
 
 ### 2. Subscribe in every server
@@ -219,6 +273,56 @@ go forwardEvents()
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo add futures-util@0.3
+```
+
+```rust
+// src/app.rs: add to the imports
+use futures_util::StreamExt;
+```
+
+```rust
+// src/app.rs: below deliver_locally
+// Sends every published event to the sockets this copy holds.
+pub async fn forward_events(redis_url: String) {
+    loop {
+        if let Err(error) = subscribe(&redis_url).await {
+            tracing::error!("Redis subscriber error: {error}");
+        }
+        // the connection was lost: wait a second and subscribe again
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn subscribe(redis_url: &str) -> redis::RedisResult<()> {
+    // a connection of its own, so your other Redis commands keep working
+    let mut pubsub = redis::Client::open(redis_url)?.get_async_pubsub().await?;
+    pubsub.subscribe(EVENTS_CHANNEL).await?;
+    let mut messages = pubsub.on_message();
+    while let Some(item) = messages.next().await {
+        let payload: String = item.get_payload()?;
+        match serde_json::from_str::<NoteEvent>(&payload) {
+            Ok(event) => deliver_locally(event.user_id, &event.message.to_string()),
+            Err(error) => tracing::error!("Bad event: {error}"),
+        }
+    }
+    Ok(())
+}
+```
+
+```rust
+// src/main.rs: add forward_events to your "use app::{...}" line, and put this
+// after the worker's if block, above the line that builds AppState
+tokio::spawn(forward_events(config.redis_url.clone()));
+```
+
+`tokio::spawn` runs `forward_events` in the background, next to your requests. `StreamExt` gives the subscription its `next()` method.
+
+</Code>
+
 The create route from T32 already calls `notify(...)`, so nothing else changes.
 
 ## Check it works
@@ -244,6 +348,12 @@ python -m websockets "ws://localhost:3000/ws?token=PASTE_TOKEN_HERE"
 <Only go>
 
 In Go, use the client from T32: `go run ./wscat "ws://localhost:3000/ws?token=PASTE_TOKEN_HERE"`.
+
+</Only>
+
+<Only rust>
+
+In Rust, use the client from T32: `cargo run --bin wscat -- "ws://localhost:3000/ws?token=PASTE_TOKEN_HERE"`.
 
 </Only>
 
