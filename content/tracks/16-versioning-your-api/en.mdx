@@ -538,7 +538,7 @@ fn mount_notes(state: &AppState) -> Router<AppState> {
 }
 ```
 
-In `new_app`, delete the old notes block: everything from `let notes = Router::new()` down to its `route_layer` call. Then replace `.merge(notes)` with this line:
+In `new_app`, delete the old notes block: everything from the comment `// every path under /notes needs a token` down to the `route_layer` call of `let notes`. Then replace `.merge(notes)` with this line:
 
 ```rust
 // src/app.rs
