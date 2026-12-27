@@ -70,6 +70,33 @@ The forgot route ignores the returned error for now; step 2 replaces that call.
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo add tokio@1.55 --features time
+```
+
+```rust
+// src/app.rs: replace send_reset_email
+pub async fn send_reset_email(port: &str, email: &str, token: &str) -> Result<(), String> {
+    tokio::time::sleep(Duration::from_secs(2)).await; // pretend the email service is slow
+    let link = format!("http://localhost:{port}/reset-password?token={token}");
+    let line = format!("[fake mailer] To: {email}. Reset link: {link}");
+    println!("{line}");
+    #[cfg(test)]
+    MAILED.lock().unwrap().push(line);
+    Ok(())
+}
+```
+
+In the forgot route, the call becomes this for now; step 2 replaces it:
+
+```rust
+let _ = send_reset_email(&state.config.port, &email, &token).await;
+```
+
+</Code>
+
 Call `POST /password/forgot` now. It takes 2 seconds.
 
 ### 2. Put a job on the queue instead
@@ -132,6 +159,53 @@ In the forgot route, replace the `sendResetEmail(email, token)` call with:
 if err := enqueue(r.Context(), "send-reset-email", map[string]string{"email": email, "token": token}); err != nil {
 	return err
 }
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: add BTreeMap to the std::collections line
+use std::collections::{BTreeMap, HashMap};
+
+// src/app.rs: add below send_reset_email
+#[derive(Serialize, Deserialize)]
+pub struct QueuedJob {
+    pub name: String,
+    pub payload: BTreeMap<String, String>,
+    pub attempts: u32,
+}
+
+async fn enqueue(
+    state: &AppState,
+    name: &str,
+    payload: BTreeMap<String, String>,
+) -> Result<(), AppError> {
+    let job = QueuedJob {
+        name: name.to_string(),
+        payload,
+        attempts: 0,
+    };
+    let data = serde_json::to_string(&job)?;
+    let _: () = state.cache.clone().lpush("jobs", data).await?;
+    Ok(())
+}
+```
+
+In the forgot route, replace the `send_reset_email` call with:
+
+```rust
+let payload = BTreeMap::from([("email".to_string(), email), ("token".to_string(), token)]);
+enqueue(&state, "send-reset-email", payload).await?;
+```
+
+Only the worker sends mail now, so nothing reads `config` in the routes until the next lesson. Tell the compiler that this is expected:
+
+```rust
+// src/app.rs: in AppState
+#[allow(dead_code)] // the next lesson reads it again
+pub config: Settings,
 ```
 
 </Code>
@@ -288,6 +362,91 @@ if len(os.Args) > 1 && os.Args[1] == "worker" {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/worker.rs
+use std::time::Duration;
+
+use redis::{AsyncCommands, AsyncConnectionConfig, Client};
+
+use crate::app::{QueuedJob, send_reset_email};
+use crate::config::Settings;
+
+// One handler for each job name.
+async fn handle(port: &str, job: &QueuedJob) -> Result<(), String> {
+    let value = |key: &str| job.payload.get(key).map_or("", String::as_str);
+    match job.name.as_str() {
+        "send-reset-email" => send_reset_email(port, value("email"), value("token")).await,
+        _ => Err("no handler for this job".to_string()),
+    }
+}
+
+// work takes jobs from the list until Redis stops answering.
+async fn work(client: &Client, port: &str) -> redis::RedisResult<()> {
+    // BRPOP waits up to 5 seconds, so this connection has no response timeout.
+    let settings = AsyncConnectionConfig::new().set_response_timeout(None);
+    let mut redis = client
+        .get_multiplexed_async_connection_with_config(&settings)
+        .await?;
+    loop {
+        // None means that nothing arrived in 5 seconds
+        let item: Option<(String, String)> = redis.brpop("jobs", 5.0).await?;
+        // the first value is the list's name, the second is the job
+        let Some((_, data)) = item else {
+            continue;
+        };
+        let mut job: QueuedJob = match serde_json::from_str(&data) {
+            Ok(job) => job,
+            Err(error) => {
+                eprintln!("Bad job: {error}");
+                continue;
+            }
+        };
+
+        match handle(port, &job).await {
+            Ok(()) => println!("Done {}", job.name),
+            Err(error) => {
+                job.attempts += 1;
+                println!("Failed {} (attempt {}): {error}", job.name, job.attempts);
+                let list = if job.attempts >= 3 {
+                    "jobs:failed"
+                } else {
+                    "jobs"
+                };
+                let data = serde_json::to_string(&job).unwrap_or(data);
+                let _: () = redis.lpush(list, data).await?;
+            }
+        }
+    }
+}
+
+pub async fn run_worker(config: &Settings) {
+    let client = Client::open(config.redis_url.as_str()).expect("REDIS_URL is not a valid address");
+    println!("Worker waiting for jobs");
+    loop {
+        if let Err(error) = work(&client, &config.port).await {
+            eprintln!("Redis error: {error}");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
+```
+
+The worker is the same program started with a different argument:
+
+```rust
+// src/main.rs: add "mod worker;" with the other mod lines, then add this
+// above "let port"
+// "cargo run -- worker" runs the worker instead of the server
+if std::env::args().nth(1).as_deref() == Some("worker") {
+    worker::run_worker(&config).await;
+    return;
+}
+```
+
+</Code>
+
 ### 4. Run it next to the server
 
 Start Redis (`docker compose up -d redis`), the server in one terminal, and the worker in a second:
@@ -312,6 +471,14 @@ python worker.py
 
 ```bash
 go run . worker
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo run -- worker
 ```
 
 </Code>
@@ -349,6 +516,21 @@ To run it with Compose, add a third service to `compose.yaml`, below `api`:
 </Code>
 
 <Code go>
+
+```yaml
+  worker:
+    build: .
+    env_file: .env
+    environment:
+      REDIS_URL: redis://redis:6379
+    command: ["/app/server", "worker"]
+    depends_on:
+      - redis
+```
+
+</Code>
+
+<Code rust>
 
 ```yaml
   worker:
@@ -411,6 +593,21 @@ resetToken := job.Payload["token"]
 
 </Code>
 
+<Code rust>
+
+In the reset test, replace the three lines `let lines = mailed();`, `assert_eq!(lines.len(), 1);` and `let (_, reset_token) = ...` with:
+
+```rust
+let mut cache = test_cache();
+let raw: String = cache.rpop("jobs", None).await.unwrap();
+let job: Value = serde_json::from_str(&raw).unwrap();
+let reset_token = job["payload"]["token"].as_str().unwrap();
+```
+
+Add `use redis::AsyncCommands;` at the top of `app_test.rs`.
+
+</Code>
+
 ## Check it works
 
 ```bash
@@ -436,10 +633,22 @@ You see `202 in 0.01s` (or similar, far below 2 seconds). Two seconds later the 
 In Go, make `return errors.New("mail server down")` the first line of `sendResetEmail`.
 
 </Only>
+
+<Only rust>
+
+In Rust, make `return Err("mail server down".into());` the first line of `send_reset_email`.
+
+</Only>
 3. In production you would use a library that never loses a job when a worker crashes: **BullMQ** for Node or **Celery** for Python. Read the first page of its docs and find the word it uses for "I finished this job".
 
 <Only go>
 
 In Go, that library is [asynq](https://github.com/hibiken/asynq).
+
+</Only>
+
+<Only rust>
+
+In Rust, that library is [apalis](https://github.com/apalis-dev/apalis).
 
 </Only>
