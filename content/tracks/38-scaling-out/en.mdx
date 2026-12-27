@@ -79,6 +79,37 @@ return logRequests(servedBy(addSecurityHeaders(allowFrontEnd(mux))))
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo add gethostname@1.1
+```
+
+```rust
+// src/app.rs: add these to the imports, skipping any you already have
+use gethostname::gethostname;
+```
+
+```rust
+// src/app.rs: near the other helpers
+// served_by says which copy of the API answered.
+async fn served_by(mut response: Response) -> Response {
+    let name = gethostname().to_string_lossy().into_owned();
+    if let Ok(value) = HeaderValue::from_str(&name) {
+        response.headers_mut().insert("X-Served-By", value);
+    }
+    response
+}
+```
+
+In `new_app`, add this just above the line that adds `log_requests`:
+
+```rust
+.layer(map_response(served_by))
+```
+
+</Code>
+
 ### 2. Configure nginx
 
 Create `nginx.conf` next to `compose.yaml`:
@@ -121,6 +152,12 @@ server {
 <Only go>
 
 In Go, the `clientIP` function from T21 reads the last `X-Forwarded-For` entry.
+
+</Only>
+
+<Only rust>
+
+In Rust, the `client_ip` function from T21 reads the last `X-Forwarded-For` entry.
 
 </Only>
 
@@ -224,6 +261,38 @@ In `compose.yaml`, replace the `api` service with these three. Keep `redis` and 
 
 </Code>
 
+<Code rust>
+
+```yaml
+  api1:
+    build: .
+    hostname: api1
+    env_file: .env
+    environment:
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      - redis
+  api2:
+    build: .
+    hostname: api2
+    env_file: .env
+    environment:
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      - redis
+  nginx:
+    image: nginx:1.27
+    ports:
+      - "3000:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - api1
+      - api2
+```
+
+</Code>
+
 Only nginx has a port on your computer. The two copies are reached through it. Stop your local server (it also uses port 3000), then:
 
 ```bash
@@ -256,6 +325,12 @@ On Windows, write `-o NUL` instead of `-o /dev/null`. `X-Served-By` alternates b
 <Only go>
 
 For the WebSocket check in Go, connect with the client from T32: `go run ./wscat "ws://localhost:3000/ws?token=PASTE_TOKEN_HERE"`.
+
+</Only>
+
+<Only rust>
+
+For the WebSocket check in Rust, connect with the client from T32: `cargo run --bin wscat -- "ws://localhost:3000/ws?token=PASTE_TOKEN_HERE"`.
 
 </Only>
 

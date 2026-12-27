@@ -93,6 +93,34 @@ Add `googleClientID: os.Getenv("GOOGLE_CLIENT_ID")`, `googleClientSecret: os.Get
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/config.rs: add to the Settings struct
+pub google_client_id: String,
+pub google_client_secret: String,
+pub google_redirect_uri: String,
+```
+
+```rust
+// src/config.rs: in load_config, above where Settings is built
+let redirect_uri = std::env::var("GOOGLE_REDIRECT_URI")
+    .ok()
+    .filter(|uri| !uri.is_empty())
+    .unwrap_or_else(|| "http://localhost:3000/auth/google/callback".to_string());
+```
+
+```rust
+// src/config.rs: in load_config, add these fields where Settings is built
+google_client_id: std::env::var("GOOGLE_CLIENT_ID").unwrap_or_default(),
+google_client_secret: std::env::var("GOOGLE_CLIENT_SECRET").unwrap_or_default(),
+google_redirect_uri: redirect_uri,
+```
+
+If a test builds `Settings` by hand, add the three fields there too.
+
+</Code>
+
 Like `WEBHOOK_SECRET` in T25, the settings are optional: without them, the Google routes answer `503` and everything else works.
 
 Create `migrations/012_google_sign_in.sql` and run the T19 runner for both databases:
@@ -316,6 +344,146 @@ func findOrCreateGoogleUser(ctx context.Context, google googleUser) (int, error)
 
 </Code>
 
+<Code rust>
+
+The `oauth2` crate builds the address for Google and exchanges the code. `--no-default-features` leaves out its built-in HTTP client (an older `reqwest`), so it uses yours.
+
+```bash
+cargo add oauth2@5.0 --no-default-features
+cargo add reqwest@0.13 --features json
+```
+
+```rust
+// src/app.rs: add these to the imports, skipping any you already have
+use oauth2::basic::BasicClient;
+use oauth2::{
+    AuthType, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointNotSet,
+    EndpointSet, HttpRequest, HttpResponse, RedirectUrl, RequestTokenError, Scope, TokenResponse,
+    TokenUrl,
+};
+
+use crate::config::Settings;
+```
+
+```rust
+// src/app.rs: near the other helpers
+const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const GOOGLE_USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";
+
+// A client that knows where Google's two addresses are.
+type GoogleClient =
+    BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
+
+#[derive(Deserialize)]
+struct GoogleUser {
+    sub: String,
+    email: String,
+    #[serde(default)]
+    email_verified: bool,
+    #[serde(default)]
+    name: String,
+}
+
+fn google_rejected() -> AppError {
+    AppError::new(StatusCode::BAD_GATEWAY, "Google rejected the sign-in")
+}
+
+fn google_client(config: &Settings) -> Result<GoogleClient, AppError> {
+    Ok(BasicClient::new(ClientId::new(config.google_client_id.clone()))
+        .set_client_secret(ClientSecret::new(config.google_client_secret.clone()))
+        .set_auth_uri(AuthUrl::new(GOOGLE_AUTH_URL.to_string())?)
+        .set_token_uri(TokenUrl::new(GOOGLE_TOKEN_URL.to_string())?)
+        .set_redirect_uri(RedirectUrl::new(config.google_redirect_uri.clone())?)
+        // send the id and secret in the form, not in a header
+        .set_auth_type(AuthType::RequestBody))
+}
+
+async fn fetch_google_user(config: &Settings, code: String) -> Result<GoogleUser, AppError> {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        // never follow a redirect that carries the secret or the token
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    // oauth2 builds the request, and this sends it with your reqwest
+    let send = |request: HttpRequest| {
+        let http = http.clone();
+        async move {
+            let response = http.execute(request.try_into()?).await?;
+            let mut answer = HttpResponse::new(Vec::new());
+            *answer.status_mut() = response.status();
+            *answer.headers_mut() = response.headers().clone();
+            *answer.body_mut() = response.bytes().await?.to_vec();
+            Ok::<_, reqwest::Error>(answer)
+        }
+    };
+    let token = google_client(config)?
+        .exchange_code(AuthorizationCode::new(code))
+        .request_async(&send)
+        .await;
+    let token = match token {
+        Ok(token) => token,
+        // Google could not be reached: our problem, so 500
+        Err(error @ RequestTokenError::Request(_)) => return Err(error.into()),
+        Err(_) => return Err(google_rejected()),
+    };
+
+    let response = http
+        .get(GOOGLE_USERINFO_URL)
+        .bearer_auth(token.access_token().secret())
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Err(google_rejected());
+    }
+    Ok(response.json().await?)
+}
+
+async fn find_or_create_google_user(pool: &PgPool, google: GoogleUser) -> Result<i32, AppError> {
+    let email = google.email.to_lowercase();
+    let known: Option<i32> = sqlx::query_scalar("select id from users where google_sub = $1")
+        .bind(&google.sub)
+        .fetch_optional(pool)
+        .await?;
+    if let Some(id) = known {
+        return Ok(id);
+    }
+    let taken: Option<i32> = sqlx::query_scalar("select id from users where email = $1")
+        .bind(&email)
+        .fetch_optional(pool)
+        .await?;
+    if taken.is_some() {
+        let message = "An account with this email already exists. Sign in with your password.";
+        return Err(AppError::new(StatusCode::CONFLICT, message));
+    }
+
+    let random = hex::encode(rand::random::<[u8; 32]>());
+    let unusable_password = tokio::task::spawn_blocking(move || {
+        Argon2::default()
+            .hash_password(random.as_bytes())
+            .map(|hash| hash.to_string())
+    })
+    .await??;
+    let name = if google.name.is_empty() {
+        &email
+    } else {
+        &google.name
+    };
+    let id = sqlx::query_scalar(
+        "insert into users (email, password_hash, name, google_sub) values ($1, $2, $3, $4) returning id",
+    )
+    .bind(&email)
+    .bind(unusable_password)
+    .bind(name)
+    .bind(&google.sub)
+    .fetch_one(pool)
+    .await?;
+    Ok(id)
+}
+```
+
+</Code>
+
 If the email already belongs to a password account, the code refuses instead of joining the two. Joining sounds friendly, but if someone else had signed up with that email and a password first, they would keep a way into the account.
 
 ### 4. Add the two routes
@@ -474,6 +642,105 @@ In `newApp`, add the two routes:
 mux.Handle("GET /auth/google", route(googleStart))
 mux.Handle("GET /auth/google/callback", route(googleCallback))
 ```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: add these to the imports, skipping any you already have
+use std::collections::HashMap;
+
+use axum::extract::Query;
+use axum::http::HeaderMap;
+use axum::http::header::{COOKIE, LOCATION, SET_COOKIE};
+```
+
+```rust
+// src/app.rs: near the other handlers
+const STATE_COOKIE: &str = "oauth_state";
+
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let cookies = headers.get(COOKIE)?.to_str().ok()?;
+    cookies
+        .split(';')
+        .find_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('='))
+}
+
+async fn google_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    if state.config.google_client_id.is_empty() {
+        let message = "Google sign-in is not set up";
+        return Err(AppError::new(StatusCode::SERVICE_UNAVAILABLE, message));
+    }
+    let random = hex::encode(rand::random::<[u8; 16]>());
+    let (url, csrf) = google_client(&state.config)?
+        .authorize_url(|| CsrfToken::new(random))
+        .add_scope(Scope::new("openid".to_string()))
+        .add_scope(Scope::new("email".to_string()))
+        .add_scope(Scope::new("profile".to_string()))
+        .url();
+    let mut cookie = format!(
+        "{STATE_COOKIE}={}; Path=/; Max-Age=600; HttpOnly; SameSite=Lax",
+        csrf.secret()
+    );
+    // Render's proxy says in X-Forwarded-Proto that the visitor used https
+    if headers.get("X-Forwarded-Proto").is_some_and(|v| v == "https") {
+        cookie.push_str("; Secure");
+    }
+    let answer = [(LOCATION, url.to_string()), (SET_COOKIE, cookie)];
+    Ok((StatusCode::FOUND, answer).into_response())
+}
+
+async fn sign_in_with_google(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+) -> Result<Json<Value>, AppError> {
+    let code = query.get("code").filter(|code| !code.is_empty());
+    let saved = cookie_value(headers, STATE_COOKIE).filter(|saved| !saved.is_empty());
+    let (Some(code), Some(saved)) = (code, saved) else {
+        return Err(bad_request("Sign-in expired or did not start here. Try again."));
+    };
+    if query.get("state").map(String::as_str) != Some(saved) {
+        return Err(bad_request("Sign-in expired or did not start here. Try again."));
+    }
+    let google = fetch_google_user(&state.config, code.clone()).await?;
+    if !google.email_verified {
+        let message = "Your Google email address is not verified";
+        return Err(AppError::new(StatusCode::FORBIDDEN, message));
+    }
+    let id = find_or_create_google_user(&state.pool, google).await?;
+    let token = hex::encode(rand::random::<[u8; 32]>());
+    sqlx::query("insert into sessions (token_hash, user_id, expires_at) values ($1, $2, now() + interval '30 days')")
+        .bind(hash_token(&token))
+        .bind(id)
+        .execute(&state.pool)
+        .await?;
+    Ok(Json(json!({ "token": token })))
+}
+
+async fn google_callback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    // the state is used once: every answer removes the cookie
+    let clear = [(SET_COOKIE, "oauth_state=; Path=/; Max-Age=0")];
+    (clear, sign_in_with_google(&state, &headers, &query).await)
+}
+```
+
+In `new_app`, add the two routes next to `/health`:
+
+```rust
+.route("/auth/google", get(google_start))
+.route("/auth/google/callback", get(google_callback))
+```
+
+The start route builds its answer by hand because Axum's `Redirect` helpers send `303`, `307` or `308`, not `302`.
 
 </Code>
 
