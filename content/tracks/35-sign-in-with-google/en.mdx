@@ -390,13 +390,15 @@ fn google_rejected() -> AppError {
 }
 
 fn google_client(config: &Settings) -> Result<GoogleClient, AppError> {
-    Ok(BasicClient::new(ClientId::new(config.google_client_id.clone()))
-        .set_client_secret(ClientSecret::new(config.google_client_secret.clone()))
-        .set_auth_uri(AuthUrl::new(GOOGLE_AUTH_URL.to_string())?)
-        .set_token_uri(TokenUrl::new(GOOGLE_TOKEN_URL.to_string())?)
-        .set_redirect_uri(RedirectUrl::new(config.google_redirect_uri.clone())?)
-        // send the id and secret in the form, not in a header
-        .set_auth_type(AuthType::RequestBody))
+    Ok(
+        BasicClient::new(ClientId::new(config.google_client_id.clone()))
+            .set_client_secret(ClientSecret::new(config.google_client_secret.clone()))
+            .set_auth_uri(AuthUrl::new(GOOGLE_AUTH_URL.to_string())?)
+            .set_token_uri(TokenUrl::new(GOOGLE_TOKEN_URL.to_string())?)
+            .set_redirect_uri(RedirectUrl::new(config.google_redirect_uri.clone())?)
+            // send the id and secret in the form, not in a header
+            .set_auth_type(AuthType::RequestBody),
+    )
 }
 
 async fn fetch_google_user(config: &Settings, code: String) -> Result<GoogleUser, AppError> {
@@ -687,7 +689,10 @@ async fn google_start(
         csrf.secret()
     );
     // Render's proxy says in X-Forwarded-Proto that the visitor used https
-    if headers.get("X-Forwarded-Proto").is_some_and(|v| v == "https") {
+    if headers
+        .get("X-Forwarded-Proto")
+        .is_some_and(|v| v == "https")
+    {
         cookie.push_str("; Secure");
     }
     let answer = [(LOCATION, url.to_string()), (SET_COOKIE, cookie)];
@@ -702,10 +707,14 @@ async fn sign_in_with_google(
     let code = query.get("code").filter(|code| !code.is_empty());
     let saved = cookie_value(headers, STATE_COOKIE).filter(|saved| !saved.is_empty());
     let (Some(code), Some(saved)) = (code, saved) else {
-        return Err(bad_request("Sign-in expired or did not start here. Try again."));
+        return Err(bad_request(
+            "Sign-in expired or did not start here. Try again.",
+        ));
     };
     if query.get("state").map(String::as_str) != Some(saved) {
-        return Err(bad_request("Sign-in expired or did not start here. Try again."));
+        return Err(bad_request(
+            "Sign-in expired or did not start here. Try again.",
+        ));
     }
     let google = fetch_google_user(&state.config, code.clone()).await?;
     if !google.email_verified {
