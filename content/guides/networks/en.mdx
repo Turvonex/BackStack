@@ -42,6 +42,18 @@ go get github.com/rs/cors@v1.11.1
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo new networks-demo
+cd networks-demo
+cargo add axum@0.8 serde_json@1.0
+cargo add tokio@1.55 --features macros,rt-multi-thread,net
+cargo add tower-http@0.7 --features cors
+```
+
+</Code>
+
 ## 2. A server with its address, port and allowed site
 
 All three settings come from the environment, so the same code runs on your computer and on a host.
@@ -157,6 +169,62 @@ func main() {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/main.rs
+use axum::http::{HeaderValue, Method};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::{Value, json};
+use tower_http::cors::{Any, CorsLayer};
+
+fn env(name: &str, fallback: &str) -> String {
+    match std::env::var(name) {
+        Ok(value) if !value.is_empty() => value,
+        _ => fallback.to_string(),
+    }
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+#[tokio::main]
+async fn main() {
+    let address = format!("{}:{}", env("HOST", "127.0.0.1"), env("PORT", "3000"));
+    let origin: HeaderValue = env("CORS_ORIGIN", "http://localhost:5173")
+        .parse()
+        .expect("CORS_ORIGIN is not a valid origin");
+
+    // Only pages from this origin may read the answers in a browser.
+    // Keep the [ ]: a single value without them is sent to every origin.
+    let cors = CorsLayer::new()
+        .allow_origin([origin])
+        .allow_methods([
+            Method::GET,
+            Method::HEAD,
+            Method::PUT,
+            Method::PATCH,
+            Method::POST,
+            Method::DELETE,
+        ])
+        .allow_headers(Any);
+
+    let app = Router::new().route("/health", get(health)).layer(cors);
+
+    let listener = tokio::net::TcpListener::bind(&address)
+        .await
+        .expect("could not listen on the address");
+    println!("Server listening on {address}");
+    axum::serve(listener, app)
+        .await
+        .expect("the server stopped");
+}
+```
+
+</Code>
+
 ## 3. Run it
 
 <Code node>
@@ -179,6 +247,14 @@ python main.py
 
 ```bash
 go run .
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo run
 ```
 
 </Code>
@@ -215,6 +291,15 @@ HOST=0.0.0.0 python main.py
 ```bash
 HOST=0.0.0.0 go run .
 # PowerShell: $env:HOST="0.0.0.0"; go run .
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+HOST=0.0.0.0 cargo run
+# PowerShell: $env:HOST="0.0.0.0"; cargo run
 ```
 
 </Code>

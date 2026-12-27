@@ -41,6 +41,12 @@ update users set role = 'admin' where email = 'admin@example.com';
 
 This server replaces that guide's server file. Keep `auth.ts`, `auth.py` or `auth.go` as it is. `where id = ... and user_id = ...` answers "does it exist" and "is it theirs" in one step, so a route cannot forget the second. Put the same `user_id` condition on every `update` and `delete`. The user id comes from the session, never from the request.
 
+<Only rust>
+
+In Rust, keep `src/auth.rs` as it is and replace `src/main.rs`.
+
+</Only>
+
 The admin route reads every note, so it is guarded with `requireRole` from the Roles guide instead.
 
 <Code node>
@@ -247,6 +253,97 @@ func main() {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/main.rs
+mod auth;
+
+use auth::{AppError, AppState, User, hash_password, login, require_login, require_role, signup};
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::StatusCode;
+use axum::middleware;
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use serde::Serialize;
+use sqlx::PgPool;
+
+#[derive(Serialize, sqlx::FromRow)]
+struct Note {
+    id: i32,
+    text: String,
+}
+
+async fn read_note(
+    State(state): State<AppState>,
+    Extension(current): Extension<User>,
+    Path(id): Path<String>,
+) -> Result<Json<Note>, AppError> {
+    // `parse` alone would accept "+1".
+    let digits = id.chars().all(|c| c.is_ascii_digit());
+    let Some(id) = id.parse::<i32>().ok().filter(|id| digits && *id > 0) else {
+        let message = "id must be a whole number from 1 to 2147483647";
+        return Err(AppError::new(StatusCode::BAD_REQUEST, message));
+    };
+    let found: Option<Note> =
+        sqlx::query_as("select id, text from notes where id = $1 and user_id = $2")
+            .bind(id)
+            .bind(current.id)
+            .fetch_optional(&state.pool)
+            .await?;
+    let Some(note) = found else {
+        return Err(AppError::new(StatusCode::NOT_FOUND, "Note not found"));
+    };
+    Ok(Json(note))
+}
+
+async fn admin_notes(State(state): State<AppState>) -> Result<Json<Vec<Note>>, AppError> {
+    let notes = sqlx::query_as("select id, text from notes order by id")
+        .fetch_all(&state.pool)
+        .await?;
+    Ok(Json(notes))
+}
+
+#[tokio::main]
+async fn main() {
+    dotenvy::dotenv().ok(); // copies .env into the environment, if the file is there
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL is not set");
+    let pool = PgPool::connect_lazy(&database_url).expect("DATABASE_URL is not valid");
+    let dummy_hash = hash_password("no account has this password".to_string())
+        .await
+        .unwrap_or_else(|_| panic!("could not make a password hash"));
+    let state = AppState {
+        pool,
+        dummy_hash: dummy_hash.into(),
+    };
+
+    let admin = Router::new()
+        .route("/admin/notes", get(admin_notes))
+        .route_layer(middleware::from_fn_with_state("admin", require_role));
+    let signed_in = Router::new()
+        .route("/notes/{id}", get(read_note))
+        .merge(admin)
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_login));
+    let app = Router::new()
+        .route("/signup", post(signup))
+        .route("/login", post(login))
+        .merge(signed_in)
+        .layer(DefaultBodyLimit::max(100_000))
+        .with_state(state);
+
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .expect("could not listen on the port");
+    println!("Server listening on port {port}");
+    axum::serve(listener, app)
+        .await
+        .expect("the server stopped");
+}
+```
+
+</Code>
+
 ## 3. Run it
 
 <Code node>
@@ -269,6 +366,14 @@ python main.py
 
 ```bash
 go run .
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo run
 ```
 
 </Code>

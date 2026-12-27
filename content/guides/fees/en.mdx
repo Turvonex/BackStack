@@ -41,6 +41,15 @@ go mod init fees-demo
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo new fees-demo
+cd fees-demo
+```
+
+</Code>
+
 ## 2. The fee on one payment
 
 A card fee is usually a percentage plus a fixed amount, and it differs by country, card and currency: **check Stripe's pricing page for your country**. The numbers below are made up. The program reads yours from the environment, not from `.env`:
@@ -152,6 +161,50 @@ It gets its own folder, `fees/`, because one Go program has one `main`.
 
 </Code>
 
+<Code rust>
+
+```rust
+// examples/fees.rs
+
+// number reads a setting, or uses the fallback.
+fn number(name: &str, fallback: i64) -> i64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(fallback)
+}
+
+// money is for currencies with two decimals.
+fn money(cents: i64) -> String {
+    format!("{}.{:02}", cents / 100, cents % 100)
+}
+
+fn main() {
+    let bps = number("FEE_BPS", 250); // made-up examples: use your own rate
+    let fixed = number("FEE_FIXED", 20);
+
+    let text = std::env::args().nth(1).unwrap_or_default();
+    let digits = (1..=9).contains(&text.len()) && text.chars().all(|c| c.is_ascii_digit());
+    let price: i64 = text.parse().unwrap_or(0);
+    let fee = (price * bps + 5000) / 10000 + fixed;
+
+    if !digits || price < fee {
+        eprintln!("Give a price in cents that is at least the fee");
+        std::process::exit(1);
+    }
+    println!(
+        "price {}, fee {}, you get {}",
+        money(price),
+        money(fee),
+        money(price - fee)
+    );
+}
+```
+
+A file in `examples/` is a separate program; run it with `cargo run --example`.
+
+</Code>
+
 ## 3. Run it
 
 <Code node>
@@ -177,6 +230,15 @@ python fees.py 500
 ```bash
 go run ./fees 1999
 go run ./fees 500
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo run -q --example fees 1999
+cargo run -q --example fees 500
 ```
 
 </Code>
@@ -215,6 +277,15 @@ FEE_BPS=290 FEE_FIXED=30 go run ./fees 1999
 
 </Code>
 
+<Code rust>
+
+```bash
+FEE_BPS=290 FEE_FIXED=30 cargo run -q --example fees 1999
+# PowerShell: $env:FEE_BPS="290"; $env:FEE_FIXED="30"; cargo run -q --example fees 1999
+```
+
+</Code>
+
 With those, `1999` gives `price 19.99, fee 0.88, you get 19.11`.
 
 This is an estimate to show while someone picks a price. The fee Stripe actually took is on each payment in the Dashboard, and in the payment's balance transaction in the API. Use that one in your records.
@@ -246,6 +317,19 @@ automatic_tax: { enabled: process.env.STRIPE_TAX === "true" },
 ```go
 // billing.go: inside stripe.CheckoutSessionCreateParams
 AutomaticTax: &stripe.CheckoutSessionCreateAutomaticTaxParams{Enabled: stripe.Bool(os.Getenv("STRIPE_TAX") == "true")},
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/billing.rs: add CreateCheckoutSessionAutomaticTax to `use stripe::{...}`,
+// then this field above `..Default::default()` in CreateCheckoutSession
+automatic_tax: Some(CreateCheckoutSessionAutomaticTax {
+    enabled: env("STRIPE_TAX", "false") == "true",
+    ..Default::default()
+}),
 ```
 
 </Code>

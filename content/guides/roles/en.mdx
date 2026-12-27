@@ -440,6 +440,250 @@ func requireRole(role string, next signedIn) signedIn {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/auth.rs
+use std::sync::Arc;
+
+use argon2::Argon2;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: PgPool,
+    // Checked when no account has the email, so both cases do the same work.
+    pub dummy_hash: Arc<str>,
+}
+
+// The signed-in user. Each server reads different fields of it.
+#[allow(dead_code)]
+#[derive(Clone, sqlx::FromRow)]
+pub struct User {
+    pub id: i32,
+    pub email: String,
+    pub role: String,
+}
+
+#[derive(Deserialize)]
+struct Credentials {
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    name: String,
+}
+
+pub struct AppError {
+    status: StatusCode,
+    message: String,
+}
+
+impl AppError {
+    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        AppError {
+            status,
+            message: message.into(),
+        }
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+// Any other error is a 500. The details stay in your log.
+impl<E: std::error::Error> From<E> for AppError {
+    fn from(error: E) -> Self {
+        eprintln!("{error}");
+        AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+    }
+}
+
+fn invalid_body() -> AppError {
+    AppError::new(StatusCode::BAD_REQUEST, "Invalid request body")
+}
+
+fn hash_token(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+fn looks_like_email(email: &str) -> bool {
+    let Some((user, domain)) = email.split_once('@') else {
+        return false;
+    };
+    !user.is_empty()
+        && !domain.contains('@')
+        && !email.contains(char::is_whitespace)
+        && domain
+            .match_indices('.')
+            .any(|(i, _)| i > 0 && i < domain.len() - 1)
+}
+
+// read_body accepts a JSON object only, and tidies the email.
+// Its error never repeats what was sent.
+fn read_body(body: Result<Json<Value>, JsonRejection>) -> Result<Credentials, AppError> {
+    let Ok(Json(Value::Object(mut fields))) = body else {
+        return Err(invalid_body());
+    };
+    fields.retain(|_, value| !value.is_null());
+    let mut body: Credentials =
+        serde_json::from_value(Value::Object(fields)).map_err(|_| invalid_body())?;
+    body.email = body.email.trim().to_lowercase();
+    body.name = body.name.trim().to_string();
+    if body.email.len() > 254 || !looks_like_email(&body.email) {
+        return Err(invalid_body());
+    }
+    Ok(body)
+}
+
+fn between(value: &str, min: usize, max: usize) -> bool {
+    (min..=max).contains(&value.chars().count())
+}
+
+// Hashing is slow on purpose, so it runs on a thread where waiting is fine.
+pub async fn hash_password(password: String) -> Result<String, AppError> {
+    let hash = tokio::task::spawn_blocking(move || {
+        Argon2::default()
+            .hash_password(password.as_bytes())
+            .map(|hash| hash.to_string())
+    })
+    .await??;
+    Ok(hash)
+}
+
+async fn verify_password(password: String, stored: String) -> Result<bool, AppError> {
+    let matches = tokio::task::spawn_blocking(move || {
+        PasswordHash::new(&stored).map(|hash| {
+            Argon2::default()
+                .verify_password(password.as_bytes(), &hash)
+                .is_ok()
+        })
+    })
+    .await??;
+    Ok(matches)
+}
+
+pub async fn signup(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    let body = read_body(body)?;
+    if !between(&body.password, 8, 200) || !between(&body.name, 1, 100) {
+        return Err(invalid_body());
+    }
+    let password_hash = hash_password(body.password).await?;
+
+    // role is not in this insert, so a client cannot choose it.
+    let inserted =
+        sqlx::query("insert into users (email, password_hash, name) values ($1, $2, $3)")
+            .bind(&body.email)
+            .bind(password_hash)
+            .bind(body.name)
+            .execute(&state.pool)
+            .await;
+    match inserted {
+        Ok(_) => Ok((StatusCode::CREATED, Json(json!({ "email": body.email })))),
+        Err(sqlx::Error::Database(error)) if error.is_unique_violation() => Err(AppError::new(
+            StatusCode::CONFLICT,
+            "An account with this email already exists",
+        )),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub async fn login(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Value>, AppError> {
+    let body = read_body(body)?;
+    if !between(&body.password, 1, 200) {
+        return Err(invalid_body());
+    }
+    let row: Option<(i32, String)> =
+        sqlx::query_as("select id, password_hash from users where email = $1")
+            .bind(body.email)
+            .fetch_optional(&state.pool)
+            .await?;
+    let (id, stored) = match row {
+        Some((id, stored)) => (Some(id), stored),
+        None => (None, state.dummy_hash.to_string()),
+    };
+    let matches = verify_password(body.password, stored).await?;
+    let Some(id) = id.filter(|_| matches) else {
+        let message = "Wrong email or password";
+        return Err(AppError::new(StatusCode::UNAUTHORIZED, message));
+    };
+
+    let token = hex::encode(rand::random::<[u8; 32]>());
+    sqlx::query(
+        "insert into sessions (token_hash, user_id, expires_at) values ($1, $2, now() + interval '30 days')",
+    )
+    .bind(hash_token(&token))
+    .bind(id)
+    .execute(&state.pool)
+    .await?;
+    Ok(Json(json!({ "token": token })))
+}
+
+pub async fn require_login(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    let token = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let current: Option<User> = sqlx::query_as(
+        "select u.id, u.email, u.role from sessions s join users u on u.id = s.user_id
+         where s.token_hash = $1 and s.expires_at > now()",
+    )
+    .bind(hash_token(&token))
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some(current) = current.filter(|_| !token.is_empty()) else {
+        let message = "Missing or invalid token";
+        return Err(AppError::new(StatusCode::UNAUTHORIZED, message));
+    };
+    request.extensions_mut().insert(current);
+    Ok(next.run(request).await)
+}
+
+// require_role goes inside require_login.
+pub async fn require_role(
+    State(role): State<&'static str>,
+    Extension(current): Extension<User>,
+    request: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    if current.role != role {
+        let message = "You are not allowed to do this";
+        return Err(AppError::new(StatusCode::FORBIDDEN, message));
+    }
+    Ok(next.run(request).await)
+}
+```
+
+</Code>
+
 And the server:
 
 <Code node>
@@ -607,6 +851,81 @@ func main() {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/main.rs
+mod auth;
+
+use auth::{AppError, AppState, User, hash_password, login, require_login, require_role, signup};
+use axum::extract::{DefaultBodyLimit, State};
+use axum::middleware;
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use serde::Serialize;
+use sqlx::PgPool;
+
+#[derive(Serialize, sqlx::FromRow)]
+struct Account {
+    email: String,
+    role: String,
+}
+
+async fn me(Extension(current): Extension<User>) -> Json<Account> {
+    Json(Account {
+        email: current.email,
+        role: current.role,
+    })
+}
+
+async fn admin_users(State(state): State<AppState>) -> Result<Json<Vec<Account>>, AppError> {
+    // Name the columns. `select *` would read the password hashes.
+    let accounts = sqlx::query_as("select email, role from users order by email")
+        .fetch_all(&state.pool)
+        .await?;
+    Ok(Json(accounts))
+}
+
+#[tokio::main]
+async fn main() {
+    dotenvy::dotenv().ok(); // copies .env into the environment, if the file is there
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL is not set");
+    let pool = PgPool::connect_lazy(&database_url).expect("DATABASE_URL is not valid");
+    let dummy_hash = hash_password("no account has this password".to_string())
+        .await
+        .unwrap_or_else(|_| panic!("could not make a password hash"));
+    let state = AppState {
+        pool,
+        dummy_hash: dummy_hash.into(),
+    };
+
+    let admin = Router::new()
+        .route("/admin/users", get(admin_users))
+        .route_layer(middleware::from_fn_with_state("admin", require_role));
+    let signed_in = Router::new()
+        .route("/me", get(me))
+        .merge(admin)
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_login));
+    let app = Router::new()
+        .route("/signup", post(signup))
+        .route("/login", post(login))
+        .merge(signed_in)
+        .layer(DefaultBodyLimit::max(100_000))
+        .with_state(state);
+
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .expect("could not listen on the port");
+    println!("Server listening on port {port}");
+    axum::serve(listener, app)
+        .await
+        .expect("the server stopped");
+}
+```
+
+</Code>
+
 ## 4. Run it
 
 <Code node>
@@ -629,6 +948,14 @@ python main.py
 
 ```bash
 go run .
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo run
 ```
 
 </Code>
