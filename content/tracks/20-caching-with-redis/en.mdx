@@ -193,7 +193,7 @@ pub cache: ConnectionManager,
 // src/app.rs: add below open_pool
 // open_redis only reads the address: it connects when it is first used.
 pub fn open_redis(url: &str) -> redis::RedisResult<ConnectionManager> {
-    // One retry, so that a request fails quickly while Redis is down.
+    // One retry, so a request does not keep retrying while Redis is down.
     let config = ConnectionManagerConfig::new().set_number_of_retries(1);
     redis::Client::open(url)?.get_connection_manager_lazy(config)
 }
