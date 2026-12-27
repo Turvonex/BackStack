@@ -100,7 +100,7 @@ export function TrackChooser({ lang, current, variant, signedIn, lessonCount, ho
     // Columns follow the space the chooser gets, not the screen: the sidebar takes some of it.
     <div className="@container">
       {note}
-      <div className="grid gap-4 @3xl:grid-cols-3">
+      <div className="grid gap-4 @lg:grid-cols-2">
         {PICKABLE_TRACKS.map((track) => (
           <div
             key={track}
