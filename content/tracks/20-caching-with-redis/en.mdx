@@ -204,7 +204,14 @@ pub fn open_redis(url: &str) -> redis::RedisResult<ConnectionManager> {
 // below the pool, and pass it to new_app
 let cache = open_redis(&config.redis_url).expect("REDIS_URL is not a valid address");
 
-axum::serve(listener, new_app(AppState { pool, config, cache }))
+axum::serve(
+    listener,
+    new_app(AppState {
+        pool,
+        config,
+        cache,
+    }),
+)
 ```
 
 </Code>

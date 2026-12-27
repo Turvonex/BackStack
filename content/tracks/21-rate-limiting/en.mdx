@@ -288,10 +288,18 @@ func clientIP(r *http.Request) string {
 // client_ip is the address that Render's proxy added last, or else the direct caller.
 fn client_ip(request: &Request) -> String {
     let headers = request.headers().get_all("x-forwarded-for");
-    let forwarded: Vec<&str> = headers.iter().filter_map(|value| value.to_str().ok()).collect();
+    let forwarded: Vec<&str> = headers
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect();
     let forwarded = forwarded.join(",");
     if !forwarded.is_empty() {
-        return forwarded.rsplit(',').next().unwrap_or("").trim().to_string();
+        return forwarded
+            .rsplit(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
     }
     match request.extensions().get::<ConnectInfo<SocketAddr>>() {
         Some(ConnectInfo(address)) => address.ip().to_string(),
@@ -301,7 +309,11 @@ fn client_ip(request: &Request) -> String {
 }
 
 // src/main.rs: add "use std::net::SocketAddr;", and the axum::serve lines become
-let app = new_app(AppState { pool, config, cache });
+let app = new_app(AppState {
+    pool,
+    config,
+    cache,
+});
 // ConnectInfo lets a handler see the address of whoever connected.
 let service = app.into_make_service_with_connect_info::<SocketAddr>();
 axum::serve(listener, service)

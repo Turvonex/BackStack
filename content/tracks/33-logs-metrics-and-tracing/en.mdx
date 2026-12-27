@@ -516,10 +516,14 @@ async fn metrics_text() -> String {
     for (route, entry) in &metrics.durations {
         let name = "http_request_duration_seconds";
         for (limit, count) in DURATION_BUCKETS.iter().zip(entry.buckets) {
-            lines.push(format!(r#"{name}_bucket{{route="{route}",le="{limit}"}} {count}"#));
+            lines.push(format!(
+                r#"{name}_bucket{{route="{route}",le="{limit}"}} {count}"#
+            ));
         }
         let Histogram { sum, count, .. } = entry;
-        lines.push(format!(r#"{name}_bucket{{route="{route}",le="+Inf"}} {count}"#));
+        lines.push(format!(
+            r#"{name}_bucket{{route="{route}",le="+Inf"}} {count}"#
+        ));
         lines.push(format!(r#"{name}_sum{{route="{route}"}} {sum}"#));
         lines.push(format!(r#"{name}_count{{route="{route}"}} {count}"#));
     }

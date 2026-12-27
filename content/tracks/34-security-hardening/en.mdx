@@ -118,7 +118,10 @@ const SECURITY_HEADERS: [(&str, &str); 5] = [
     ("x-content-type-options", "nosniff"),
     ("x-frame-options", "DENY"),
     ("referrer-policy", "no-referrer"),
-    ("strict-transport-security", "max-age=31536000; includeSubDomains"),
+    (
+        "strict-transport-security",
+        "max-age=31536000; includeSubDomains",
+    ),
     ("cross-origin-resource-policy", "same-origin"),
 ];
 
@@ -406,7 +409,7 @@ async fn json_too_large(response: Response) -> Response {
 }
 ```
 
-In `read_body`, add this arm just above the `_ =>` arm:
+In `read_body`, add this arm just above the first `_ =>` arm, the one in `match body`:
 
 ```rust
 Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
