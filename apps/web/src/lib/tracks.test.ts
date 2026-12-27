@@ -3,7 +3,6 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import type { Track } from "@backstack/shared";
 import { defaultContentRoot } from "./content";
 import { RUST_FROM_ORDER, findCodePairProblems, getTrackLesson, listTrackLessons, listTrackLessonsOrEmpty } from "./tracks";
 import en from "../messages/en.json";
@@ -171,9 +170,6 @@ describe("findCodePairProblems", () => {
   });
 });
 
-/** Lessons from RUST_FROM_ORDER up to this order must have Rust code; each batch of Rust lessons raises it. */
-const RUST_LESSONS_THROUGH = 39;
-
 describe("repository content", () => {
   let lessons: Awaited<ReturnType<typeof listTrackLessons>> = [];
   const tracksDir = path.join(defaultContentRoot(), "tracks");
@@ -197,8 +193,7 @@ describe("repository content", () => {
       await expect(serialize(r.source, mdxOptions), l.slug).resolves.toBeTruthy();
       expect(r.source, l.slug).toMatch(/\*\*Goal:\*\*/);
       expect(r.source, l.slug).toMatch(/^## Try it\s*$/m);
-      const rust = l.order >= RUST_FROM_ORDER && l.order <= RUST_LESSONS_THROUGH;
-      const required: Track[] = rust ? ["node", "python", "go", "rust"] : ["node", "python", "go"];
+      const required = l.order >= RUST_FROM_ORDER ? (["node", "python", "go", "rust"] as const) : (["node", "python", "go"] as const);
       expect(findCodePairProblems(r.source, required), l.slug).toEqual([]);
       expect(r.source, l.slug).toMatch(/<Code node>/);
     }
@@ -232,12 +227,12 @@ describe("honest copy: the Lab and the exam are coming soon", () => {
     expect(en["home.topic4Body"]).toContain("Coming soon: a final project exam");
   });
 
-  it("the copy about choosing a track names Go", () => {
-    expect(en["home.topic3Body"]).toContain("Node.js, Python or Go");
-    expect(en["home.feat3Body"]).toBe("Same lessons in every language. Pick Node.js, Python or Go and switch any time.");
-    expect(SITE_DESCRIPTION).toContain("Node, Python or Go");
+  it("the copy about choosing a track names Go and Rust", () => {
+    expect(en["home.topic3Body"]).toContain("Node.js, Python, Go or Rust");
+    expect(en["home.feat3Body"]).toBe("Same lessons in every language. Pick Node.js, Python, Go or Rust and switch any time.");
+    expect(SITE_DESCRIPTION).toContain("Node, Python, Go or Rust");
     const welcome = readFileSync(path.join(defaultContentRoot(), "foundation", "00-welcome", "en.mdx"), "utf8");
-    expect(welcome).toContain("**Node.js**, **Python** or **Go**");
+    expect(welcome).toContain("**Node.js**, **Python**, **Go** or **Rust**");
   });
 
   it("the welcome lesson does not call the tracks coming soon", () => {
