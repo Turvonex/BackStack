@@ -18,7 +18,7 @@ quiz:
   - q: "Why compare signatures with timingSafeEqual or compare_digest instead of ==?"
     options: ["== does not work on hex text","A normal compare stops at the first different character, and that timing can leak how much of a guess was right","It is faster"]
     answer: 1
-    why: "A constant-time compare takes the same time however many characters match, so an attacker learns nothing from measuring it. In Go that is hmac.Equal."
+    why: "A constant-time compare takes the same time however many characters match, so an attacker learns nothing from measuring it. In Go that is hmac.Equal, and in Rust the hmac crate's verify_slice."
 ---
 
 **Goal:** add `POST /webhooks/payments`, which only accepts events signed with your `WEBHOOK_SECRET`, records each event id once, and answers `200` to repeats without handling them again.
@@ -79,6 +79,27 @@ Run `gofmt -w .` to line up the struct fields.
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo add hmac@0.13
+openssl rand -hex 32
+```
+
+On Windows, run `openssl` in Git Bash.
+
+```rust
+// src/config.rs: add to the Settings struct
+pub webhook_secret: String,
+```
+
+```rust
+// src/config.rs: in load_config, add this field where Settings is built
+webhook_secret: std::env::var("WEBHOOK_SECRET").unwrap_or_default(),
+```
+
+</Code>
+
 Add the printed value to `.env` as `WEBHOOK_SECRET=...`, and later to Render's environment settings. Never commit it.
 
 ### 2. Add a table of handled events
@@ -129,6 +150,17 @@ func rawBody(r *http.Request) ([]byte, error) {
 ```
 
 Go parses nothing until you ask, so read the bytes first and decode them afterwards.
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: add to the imports, if it isn't there yet
+use axum::body::Bytes;
+```
+
+A handler whose last argument is `Bytes` gets the body exactly as it arrived, so there is no helper to write.
 
 </Code>
 
@@ -270,6 +302,88 @@ mux.Handle("POST /webhooks/payments", route(paymentWebhook))
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app.rs: add these to the imports, skipping any you already have
+use axum::http::HeaderMap;
+use hmac::{Hmac, KeyInit, Mac};
+```
+
+```rust
+// src/app.rs: near the other types and handlers
+#[derive(Deserialize)]
+struct PaymentEvent {
+    #[serde(default)]
+    id: String,
+    #[serde(default, rename = "type")]
+    kind: String,
+}
+
+#[derive(Serialize)]
+struct WebhookAnswer {
+    received: bool,
+    duplicate: bool,
+}
+
+fn valid_signature(secret: &str, body: &[u8], signature: &str) -> bool {
+    let Ok(given) = hex::decode(signature) else {
+        return false;
+    };
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("any length works");
+    mac.update(body);
+    // verify_slice takes the same time however many bytes match
+    mac.verify_slice(&given).is_ok()
+}
+
+async fn payment_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<WebhookAnswer>, AppError> {
+    let secret = &state.config.webhook_secret;
+    if secret.is_empty() {
+        let message = "Webhooks are not configured";
+        return Err(AppError::new(StatusCode::SERVICE_UNAVAILABLE, message));
+    }
+    let signature = headers.get("X-Signature").and_then(|v| v.to_str().ok());
+    if !signature.is_some_and(|s| valid_signature(secret, &body, s)) {
+        let message = "Invalid signature";
+        return Err(AppError::new(StatusCode::UNAUTHORIZED, message));
+    }
+    let invalid = || bad_request("Event body is not valid");
+    let event: PaymentEvent = serde_json::from_slice(&body).map_err(|_| invalid())?;
+    if check_length("id", &event.id, 1, 100).is_err()
+        || check_length("type", &event.kind, 1, 100).is_err()
+    {
+        return Err(invalid());
+    }
+    let id: Option<String> = sqlx::query_scalar(
+        "insert into processed_events (id, type) values ($1, $2) on conflict (id) do nothing returning id",
+    )
+    .bind(&event.id)
+    .bind(&event.kind)
+    .fetch_optional(&state.pool)
+    .await?;
+    let duplicate = id.is_none();
+    if !duplicate {
+        println!("Payment event {} {}", event.kind, event.id);
+    }
+    Ok(Json(WebhookAnswer {
+        received: true,
+        duplicate,
+    }))
+}
+```
+
+In `new_app`, add the route above the `.fallback(...)` line:
+
+```rust
+.route("/webhooks/payments", post(payment_webhook))
+```
+
+</Code>
+
 ### 5. Write a tiny signer, to play the sender
 
 <Code node>
@@ -336,6 +450,28 @@ It gets its own folder, because one Go program has one `main`.
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/bin/sign.rs
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
+
+fn main() {
+    dotenvy::dotenv().ok();
+    let file = std::env::args().nth(1).expect("give the file to sign");
+    let body = std::fs::read(file).expect("could not read the file");
+    let secret = std::env::var("WEBHOOK_SECRET").unwrap_or_default();
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("any length works");
+    mac.update(&body);
+    println!("{}", hex::encode(mac.finalize().into_bytes()));
+}
+```
+
+A file in `src/bin` is a program of its own: run it with `cargo run --bin sign -- event.json`.
+
+</Code>
+
 ## Check it works
 
 Write an event to a file, sign the file, and send exactly that file. `--data-binary` sends the bytes unchanged, while `-d` would strip line breaks and break the signature.
@@ -389,6 +525,24 @@ PowerShell:
 ```powershell
 '{"id":"evt_1","type":"payment.succeeded"}' | Set-Content event.json
 $sig = go run ./sign event.json
+curl.exe -i -X POST http://localhost:3000/webhooks/payments -H "Content-Type: application/json" -H "X-Signature: $sig" --data-binary "@event.json"
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+echo '{"id":"evt_1","type":"payment.succeeded"}' > event.json
+SIG=$(cargo run -q --bin sign -- event.json)
+curl -i -X POST http://localhost:3000/webhooks/payments -H "Content-Type: application/json" -H "X-Signature: $SIG" --data-binary @event.json
+```
+
+PowerShell:
+
+```powershell
+'{"id":"evt_1","type":"payment.succeeded"}' | Set-Content event.json
+$sig = cargo run -q --bin sign -- event.json
 curl.exe -i -X POST http://localhost:3000/webhooks/payments -H "Content-Type: application/json" -H "X-Signature: $sig" --data-binary "@event.json"
 ```
 

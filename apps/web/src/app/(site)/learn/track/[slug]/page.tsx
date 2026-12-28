@@ -6,7 +6,7 @@ import { MDXRemote } from "next-mdx-remote/rsc";
 import { cookies } from "next/headers";
 import { trackMdxOptions } from "@/lib/mdx";
 import { FLAVOR_COOKIE, parseFlavor } from "@/lib/codeFlavor";
-import { getTrackLesson, listTrackLessons } from "@/lib/tracks";
+import { RUST_FROM_ORDER, getTrackLesson, listTrackLessons } from "@/lib/tracks";
 import { nextInOrder } from "@/lib/course";
 import { trackHref, trackKey, trackMinutes } from "@/lib/trackCourse";
 import { getPrefs } from "@/lib/prefsServer";
@@ -22,6 +22,7 @@ import { Icon } from "@/components/sidebar/parts";
 import { trackComponents, trackForPage } from "@/components/track/trackMdx";
 import { FlavorRoot, FlavorSwitch } from "@/components/track/FlavorSwitch";
 import { TrackChooser } from "@/components/track/TrackChooser";
+import { RustSetup } from "@/components/track/RustSetup";
 import { ChallengeNote } from "@/components/track/ChallengeNote";
 import { PracticeQuiz } from "@/components/track/PracticeQuiz";
 import { headingComponents } from "@/components/lesson/Headings";
@@ -86,8 +87,11 @@ export default async function TrackLessonPage({ params }: { params: Promise<{ sl
   const next = nextInOrder(lessons, meta.slug);
   const key = trackKey(meta.slug);
   const headings = headingsFromSource(source);
-  const [options, flavor] = await Promise.all([trackMdxOptions(shown), cookies().then((c) => parseFlavor(c.get(FLAVOR_COOKIE)?.value))]);
-  const body = <MDXRemote source={source} options={options} components={{ ...trackComponents(shown), ...headingComponents() }} />;
+  // Lessons before Rust starts have no Rust code, so a Rust learner reads them with the Node.js code and no step is empty.
+  const rustBasics = shown === "rust" && meta.order < RUST_FROM_ORDER;
+  const bodyTrack = rustBasics ? "node" : shown;
+  const [options, flavor] = await Promise.all([trackMdxOptions(bodyTrack), cookies().then((c) => parseFlavor(c.get(FLAVOR_COOKIE)?.value))]);
+  const body = <MDXRemote source={source} options={options} components={{ ...trackComponents(bodyTrack), ...headingComponents() }} />;
   return (
     <div className="xl:mx-auto xl:grid xl:max-w-[calc(68ch+15rem)] xl:grid-cols-[minmax(0,68ch)_12rem] xl:gap-12">
     <article className="mx-auto max-w-[68ch] xl:mx-0">
@@ -98,7 +102,8 @@ export default async function TrackLessonPage({ params }: { params: Promise<{ sl
         </p>
         <h1 className="mt-1.5 text-3xl font-bold tracking-tight">{title}</h1>
       </header>
-      {shown === "node" ? (
+      {rustBasics ? <RustSetup lang={lang} /> : null}
+      {bodyTrack === "node" ? (
         // The whole lesson follows one TypeScript / JavaScript choice; the top switch sets it before the first command.
         <FlavorRoot initial={flavor}>
           <FlavorSwitch lang={lang} label />

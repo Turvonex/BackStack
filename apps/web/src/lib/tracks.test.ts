@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { defaultContentRoot } from "./content";
-import { findCodePairProblems, getTrackLesson, listTrackLessons, listTrackLessonsOrEmpty } from "./tracks";
+import { RUST_FROM_ORDER, findCodePairProblems, getTrackLesson, listTrackLessons, listTrackLessonsOrEmpty } from "./tracks";
 import en from "../messages/en.json";
 import { SITE_DESCRIPTION } from "./site";
 
@@ -147,9 +147,26 @@ describe("findCodePairProblems", () => {
     expect(findCodePairProblems(`${step(...all)}\n\ntext\n\n${step(...all)}`, all)).toEqual([]);
     expect(findCodePairProblems(`${step(...all)}\n\ntext\n\n${step("node", "python")}`, all)).toHaveLength(1);
   });
-  it("accepts Only go and rejects Only rust", () => {
+  it("accepts Only go and Only rust", () => {
     expect(findCodePairProblems("<Only go>\nx\n</Only>")).toEqual([]);
-    expect(findCodePairProblems("<Only rust>\nx\n</Only>")).toHaveLength(1);
+    expect(findCodePairProblems("<Only rust>\nx\n</Only>")).toEqual([]);
+  });
+
+  const withRust = ["node", "python", "go", "rust"] as const;
+  it("accepts node, python, go and rust in order", () => {
+    expect(findCodePairProblems(step(...withRust), withRust)).toEqual([]);
+    expect(findCodePairProblems(step(...withRust))).toEqual([]);
+  });
+  it("reports rust before go", () => {
+    const p = findCodePairProblems(step("node", "python", "rust", "go"));
+    expect(p).toHaveLength(1);
+    expect(p[0]).toMatch(/order.*<Code go>, <Code rust>/);
+  });
+  it("reports a missing rust block only when rust is required", () => {
+    expect(findCodePairProblems(step(...all), all)).toEqual([]);
+    const p = findCodePairProblems(step(...all), withRust);
+    expect(p).toHaveLength(1);
+    expect(p[0]).toMatch(/line 1: .*<Code go> block must be followed by a <Code rust> block/);
   });
 });
 
@@ -176,7 +193,8 @@ describe("repository content", () => {
       await expect(serialize(r.source, mdxOptions), l.slug).resolves.toBeTruthy();
       expect(r.source, l.slug).toMatch(/\*\*Goal:\*\*/);
       expect(r.source, l.slug).toMatch(/^## Try it\s*$/m);
-      expect(findCodePairProblems(r.source, ["node", "python", "go"]), l.slug).toEqual([]);
+      const required = l.order >= RUST_FROM_ORDER ? (["node", "python", "go", "rust"] as const) : (["node", "python", "go"] as const);
+      expect(findCodePairProblems(r.source, required), l.slug).toEqual([]);
       expect(r.source, l.slug).toMatch(/<Code node>/);
     }
   });
@@ -209,12 +227,12 @@ describe("honest copy: the Lab and the exam are coming soon", () => {
     expect(en["home.topic4Body"]).toContain("Coming soon: a final project exam");
   });
 
-  it("the copy about choosing a track names Go", () => {
-    expect(en["home.topic3Body"]).toContain("Node.js, Python or Go");
-    expect(en["home.feat3Body"]).toBe("Same lessons in every language. Pick Node.js, Python or Go and switch any time.");
-    expect(SITE_DESCRIPTION).toContain("Node, Python or Go");
+  it("the copy about choosing a track names Go and Rust", () => {
+    expect(en["home.topic3Body"]).toContain("Node.js, Python, Go or Rust");
+    expect(en["home.feat3Body"]).toBe("Same lessons in every language. Pick Node.js, Python, Go or Rust and switch any time.");
+    expect(SITE_DESCRIPTION).toContain("Node, Python, Go or Rust");
     const welcome = readFileSync(path.join(defaultContentRoot(), "foundation", "00-welcome", "en.mdx"), "utf8");
-    expect(welcome).toContain("**Node.js**, **Python** or **Go**");
+    expect(welcome).toContain("**Node.js**, **Python**, **Go** or **Rust**");
   });
 
   it("the welcome lesson does not call the tracks coming soon", () => {

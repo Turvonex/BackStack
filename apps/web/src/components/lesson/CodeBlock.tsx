@@ -17,6 +17,8 @@ const LABELS: Record<string, string> = {
   python: "Python",
   go: "Go",
   golang: "Go",
+  rust: "Rust",
+  rs: "Rust",
   json: "JSON",
   sql: "SQL",
   yaml: "YAML",

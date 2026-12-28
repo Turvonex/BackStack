@@ -45,6 +45,10 @@ describe("challenges 01 to 07", () => {
           expect(c.starter?.go).toBeTruthy();
           expect(c.starter?.go).toContain('os.Getenv("PORT")');
         });
+        it("has a Rust starter that reads the port from PORT", () => {
+          expect(c.starter?.rust).toBeTruthy();
+          expect(c.starter?.rust).toContain('std::env::var("PORT")');
+        });
       }
       it("needs a database exactly for 05 to 07", () => {
         expect(c.needsDatabase).toBe(Number(c.slug.slice(0, 2)) >= 5);
@@ -67,10 +71,11 @@ describe("database challenges 05 to 07", () => {
 });
 
 describe("hints", () => {
-  it("a hint that names Node or Python covers Go too", () => {
+  it("a hint that names Node or Python covers Go and Rust too", () => {
     for (const c of challenges) {
       for (const hint of c.hints ?? []) {
         if (/\b(Node|Python|Express|FastAPI)\b/.test(hint)) expect(hint, c.slug).toMatch(/\bGo\b/);
+        if (/\b(Node|Python|Express|FastAPI)\b/.test(hint)) expect(hint, c.slug).toMatch(/\bRust\b/);
       }
     }
   });

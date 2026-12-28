@@ -49,6 +49,18 @@ go mod init requests-demo
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo new requests-demo
+cd requests-demo
+cargo add axum@0.8 serde_json@1.0
+cargo add serde@1.0 --features derive
+cargo add tokio@1.55 --features macros,rt-multi-thread,net
+```
+
+</Code>
+
 ## 2. Write the route
 
 It reads all five parts and sends them back.
@@ -185,6 +197,81 @@ func main() {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/main.rs
+use std::collections::HashMap;
+
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::routing::post;
+use axum::{Json, Router};
+use serde::Serialize;
+use serde_json::Value;
+
+// A struct keeps the fields in this order.
+#[derive(Serialize)]
+struct Reply {
+    method: String,
+    id: String,
+    tag: String,
+    client: String,
+    title: String,
+}
+
+// Each argument reads one part of the request. The body comes last.
+async fn create_note(
+    method: Method,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Reply>, (StatusCode, &'static str)> {
+    let body = match serde_json::from_slice::<Value>(&body) {
+        Ok(body) if body.is_object() => body,
+        _ => return Err((StatusCode::BAD_REQUEST, "invalid JSON body")),
+    };
+    // A missing title is "". A title that is not text is refused.
+    let title = match &body["title"] {
+        Value::Null => "",
+        Value::String(title) => title,
+        _ => return Err((StatusCode::BAD_REQUEST, "invalid JSON body")),
+    };
+    let client = headers
+        .get("X-Client")
+        .and_then(|value| value.to_str().ok());
+
+    Ok(Json(Reply {
+        method: method.to_string(),
+        id,
+        tag: query.get("tag").cloned().unwrap_or_default(),
+        client: client.unwrap_or_default().to_string(),
+        title: title.to_string(),
+    }))
+}
+
+#[tokio::main]
+async fn main() {
+    let app = Router::new()
+        .route("/users/{id}/notes", post(create_note))
+        // This stops a huge body.
+        .layer(DefaultBodyLimit::max(100_000));
+
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .expect("could not listen on the port");
+    println!("Server listening on port {port}");
+    axum::serve(listener, app)
+        .await
+        .expect("the server stopped");
+}
+```
+
+</Code>
+
 ## 3. Run it
 
 <Code node>
@@ -210,6 +297,20 @@ go run .
 ```
 
 </Code>
+
+<Code rust>
+
+```bash
+cargo run
+```
+
+</Code>
+
+<Only rust>
+
+The first `cargo run` compiles every crate, so it takes a few minutes; later runs are much faster.
+
+</Only>
 
 ## 4. Check it with curl
 

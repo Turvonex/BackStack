@@ -18,7 +18,7 @@ quiz:
   - q: "Why is node_modules (or .venv) in .dockerignore?"
     options: ["It is too big to copy","The image installs its own packages for Linux, and your Windows or Mac copies would not work there","Docker does not allow folders"]
     answer: 1
-    why: "Some packages, like argon2, contain compiled code for one system. The image runs Linux, so it installs its own copies during the build. (Go keeps packages outside your project, so a Go project has no such folder.)"
+    why: "Some packages, like argon2, contain compiled code for one system. The image runs Linux, so it installs its own copies during the build. (Go keeps packages outside your project, so a Go project has no such folder. Rust keeps its build output in target/, which is listed for the same reason.)"
 ---
 
 **Goal:** run the notes API inside a Docker container with one command, and start it together with Redis using `compose.yaml`.
@@ -28,6 +28,12 @@ A container is your app plus everything it needs (the right Node or Python, the 
 <Only go>
 
 A Go program doesn't need Go at run time: the build turns your code into one file, and only that file goes into the final image.
+
+</Only>
+
+<Only rust>
+
+Like Go, a Rust program needs no Rust at run time: only the compiled file goes into the final image.
 
 </Only>
 
@@ -115,6 +121,28 @@ The first stage compiles; `gcr.io/distroless/static` holds almost nothing beside
 
 </Code>
 
+<Code rust>
+
+```dockerfile
+FROM rust:1-slim AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src
+COPY . .
+RUN touch src/main.rs && cargo build --release
+
+FROM gcr.io/distroless/cc-debian13
+WORKDIR /app
+COPY --from=build /src/target/release/notes-api /app/server
+ENV PORT=3000
+EXPOSE 3000
+CMD ["/app/server"]
+```
+
+The empty `main.rs` makes cargo build your crates in a layer of their own, reused until `Cargo.toml` or `Cargo.lock` changes; the first build takes several minutes. `cc-debian13` has the C library of the same Debian release as `rust:1-slim`, so the program can start there.
+
+</Code>
+
 Packages are copied and installed **before** the code, so changing your code does not reinstall everything.
 
 ### 3. Keep secrets and junk out of the image
@@ -130,6 +158,12 @@ __pycache__
 .git
 ```
 
+<Only rust>
+
+Add a line `target`: your computer's build output is large and useless inside the image.
+
+</Only>
+
 ### 4. Build and run
 
 ```bash
@@ -138,6 +172,12 @@ docker run --rm --env-file .env -p 3000:3000 notes-api
 ```
 
 `--env-file .env` hands your `DATABASE_URL` to the container when it starts. `--rm` deletes the container when you stop it with Ctrl+C.
+
+<Only rust>
+
+Use `docker run --rm --init --env-file .env -p 3000:3000 notes-api` instead. Without `--init`, a Rust program that is the container's first process ignores Ctrl+C.
+
+</Only>
 
 ### 5. Add Redis with Docker Compose
 
@@ -192,10 +232,22 @@ You should see `PONG`. Stop everything with Ctrl+C, then `docker compose down`.
 In Go, replace the last `FROM gcr.io/distroless/static` line with `FROM golang:1.26-alpine` and compare.
 
 </Only>
+
+<Only rust>
+
+In Rust, replace the last `FROM gcr.io/distroless/cc-debian13` line with `FROM rust:1-slim` and compare.
+
+</Only>
 3. Remove `.env` from `.dockerignore`, build, and run `docker run --rm notes-api cat .env`. That is why it belongs in `.dockerignore`. Put it back.
 
 <Only go>
 
 The Go image has no `cat`, and only the program is copied into it, so look in the build stage: `docker build --target build -t notes-build .`, then `docker run --rm notes-build cat .env`.
+
+</Only>
+
+<Only rust>
+
+The Rust image has no `cat` either, so look in the build stage with the same two commands as Go.
 
 </Only>

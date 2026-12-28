@@ -81,6 +81,22 @@ Then delete `escapeLike` and `likeEscaper`: nothing else uses them.
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app.rs: in find_notes_page, replace the block that starts `if let Some(q)`
+if let Some(q) = query.get("q") {
+    check_length("q", q, 1, 100)?;
+    sql.push(" and search @@ websearch_to_tsquery('english', ");
+    sql.push_bind(q);
+    sql.push(")");
+}
+```
+
+Then delete `escape_like`: nothing else uses it, and `cargo clippy` complains about code that is never used.
+
+</Code>
+
 `websearch_to_tsquery` reads the search the way search boxes do: `rice -buy` means "rice but not buy", and `"call rina"` in quotes means that exact phrase. It never fails on odd input, so `%` and `_` need no escaping any more. If nothing else uses `escapeLike` / `escape_like`, delete it.
 
 The cursor and the order are untouched, so paging works exactly as before.

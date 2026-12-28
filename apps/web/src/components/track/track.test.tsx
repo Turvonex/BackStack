@@ -36,6 +36,18 @@ describe("trackComponents", () => {
     expect(renderToStaticMarkup(<Only node><p>node prose</p></Only>)).toBe("");
     expect(renderToStaticMarkup(<Only python><p>python prose</p></Only>)).toBe("");
   });
+  it("shows Rust blocks only on the Rust track", () => {
+    const { Code, Only } = trackComponents("rust");
+    expect(renderToStaticMarkup(<Code rust><p>rust code</p></Code>)).toBe("<p>rust code</p>");
+    expect(renderToStaticMarkup(<Only rust><p>rust prose</p></Only>)).toBe("<p>rust prose</p>");
+    expect(renderToStaticMarkup(<Code node><p>node code</p></Code>)).toBe("");
+    expect(renderToStaticMarkup(<Code go><p>go code</p></Code>)).toBe("");
+    for (const track of ["node", "python", "go"] as const) {
+      const other = trackComponents(track);
+      expect(renderToStaticMarkup(<other.Code rust><p>rust code</p></other.Code>)).toBe("");
+      expect(renderToStaticMarkup(<other.Only rust><p>rust prose</p></other.Only>)).toBe("");
+    }
+  });
   it("hides Go blocks on the other tracks", () => {
     for (const track of ["node", "python"] as const) {
       const { Code, Only } = trackComponents(track);
@@ -103,9 +115,10 @@ describe("TrackChooser", () => {
     expect(html).toMatch(/<span[^>]*>Your track<\/span>/);
     expect(html).not.toMatch(/<button[^>]*>(?:<span[^>]*>)?Your track</);
     expect(html).not.toContain("disabled=\"\"");
-    expect(html.match(/<button/g)).toHaveLength(2);
+    expect(html.match(/<button/g)).toHaveLength(3);
     expect(html).toContain("Switch to Python");
     expect(html).toContain("Switch to Go");
+    expect(html).toContain("Switch to Rust");
     expect(html).not.toContain("Switch to Node.js");
     expect(html).toContain("17 lessons · about 5 hours");
   });
@@ -114,16 +127,18 @@ describe("TrackChooser", () => {
     expect(html).toContain("Choose Node.js");
     expect(html).toContain("Choose Python");
     expect(html).toContain("Choose Go");
+    expect(html).toContain("Choose Rust");
   });
-  it("renders three cards, Go included", () => {
+  it("renders four cards, Rust with its blurb", () => {
     const html = renderToStaticMarkup(<TrackChooser {...props} variant="cards" current={null} signedIn />);
-    expect(html.match(/<h3/g)).toHaveLength(3);
-    for (const name of ["Node.js", "Python", "Go"]) expect(html).toContain(`>${name}</h3>`);
+    expect(html.match(/<h3/g)).toHaveLength(4);
+    for (const name of ["Node.js", "Python", "Go", "Rust"]) expect(html).toContain(`>${name}</h3>`);
     expect(html).toContain(enMessages["track.goLine"]);
+    expect(html).toContain(enMessages["track.rustBlurb"]);
   });
   it("sends signed-out visitors to sign up", () => {
     const html = renderToStaticMarkup(<TrackChooser {...props} variant="cards" current={null} signedIn={false} />);
-    expect(html.match(/href="\/register\?next=\/learn"/g)).toHaveLength(3);
+    expect(html.match(/href="\/register\?next=\/learn"/g)).toHaveLength(4);
     expect(html).not.toContain("<button");
   });
   it("says when the track could not be loaded, and still offers every track", () => {
@@ -137,10 +152,10 @@ describe("TrackChooser", () => {
     }
     expect(renderToStaticMarkup(<TrackChooser {...props} variant="cards" current={null} signedIn />)).not.toContain("couldn");
   });
-  it("prompts with three buttons", () => {
+  it("prompts with four buttons", () => {
     const html = renderToStaticMarkup(<TrackChooser {...props} variant="prompt" current={null} signedIn />);
     expect(html).toContain("Choose your track to read this lesson");
-    expect(html.match(/<button/g)).toHaveLength(3);
+    expect(html.match(/<button/g)).toHaveLength(4);
   });
 });
 

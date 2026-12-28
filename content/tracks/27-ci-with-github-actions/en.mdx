@@ -141,6 +141,46 @@ jobs:
 
 </Code>
 
+<Code rust>
+
+```yaml
+name: test
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: notes_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: echo "DATABASE_URL=postgres://postgres:postgres@localhost:5432/notes_test" > .env.test
+      - run: cargo run --bin migrate -- --env .env.test
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test -- --test-threads=1
+```
+
+Commit `Cargo.lock` too, so CI builds the same versions as your computer.
+
+</Code>
+
 What each part does:
 
 - `services` starts Postgres and Redis next to the job. The health check makes the job wait until Postgres accepts connections.
@@ -170,6 +210,12 @@ In Go, the last step shows a summary such as `ok  notes-api  0.8s`.
 
 </Only>
 
+<Only rust>
+
+In Rust, look for a line such as `test result: ok. 14 passed`; the programs in `src/bin` print their own `0 passed` lines around it. The first run takes several minutes, because every crate is compiled.
+
+</Only>
+
 Now break it on purpose. Create a branch, change one expected value in a test, push, and open a pull request. The check turns red, the pull request shows **Some checks were not successful**, and the merge button is blocked.
 
 ## Try it
@@ -181,5 +227,11 @@ Now break it on purpose. Create a branch, change one expected value in a test, p
 <Only go>
 
 For item 1 in Go, add `- run: go vet ./...`. It runs more checks than `go test` does by itself.
+
+</Only>
+
+<Only rust>
+
+For item 1 in Rust, add `- run: cargo fmt --check`. It fails the run when a file is not formatted.
 
 </Only>

@@ -266,6 +266,139 @@ Run `gofmt -w .` to line up the struct fields.
 
 </Code>
 
+<Code rust>
+
+`tracing` writes the JSON line, and `uuid` makes request ids.
+
+```bash
+cargo add tracing-subscriber@0.3 --features json
+cargo add uuid@1.30 --features v4
+```
+
+```rust
+// src/app.rs: add these to the imports, skipping any you already have
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use axum::extract::{MatchedPath, Request};
+use axum::http::HeaderValue;
+use axum::middleware::Next;
+use chrono::Utc;
+use uuid::Uuid;
+```
+
+```rust
+// src/app.rs: replaces the T13 log_requests
+const DURATION_BUCKETS: [f64; 6] = [0.005, 0.01, 0.05, 0.1, 0.5, 1.0];
+
+#[derive(Default)]
+struct Histogram {
+    buckets: [u64; 6],
+    sum: f64,
+    count: u64,
+}
+
+// Written by many requests at the same time, so a lock guards it.
+static METRICS: Mutex<Metrics> = Mutex::new(Metrics {
+    requests: BTreeMap::new(),
+    durations: BTreeMap::new(),
+});
+
+struct Metrics {
+    requests: BTreeMap<String, u64>,
+    durations: BTreeMap<String, Histogram>,
+}
+
+fn record_request(method: &str, route: &str, status: u16, seconds: f64) {
+    let mut metrics = METRICS.lock().unwrap();
+    let labels = format!(r#"method="{method}",route="{route}",status="{status}""#);
+    *metrics.requests.entry(labels).or_default() += 1;
+    let entry = metrics.durations.entry(route.to_string()).or_default();
+    for (bucket, limit) in entry.buckets.iter_mut().zip(DURATION_BUCKETS) {
+        if seconds <= limit {
+            *bucket += 1;
+        }
+    }
+    entry.sum += seconds;
+    entry.count += 1;
+}
+
+// Gives every request an id, counts it and logs one JSON line.
+async fn log_requests(request: Request, next: Next) -> Response {
+    let start = Instant::now();
+    let request_id = request
+        .headers()
+        .get("X-Request-Id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|id| !id.is_empty() && id.len() <= 100)
+        .map_or_else(|| Uuid::new_v4().to_string(), str::to_string);
+    let method = request.method().to_string();
+    let path = request.uri().path().to_string();
+    // The route that answered, such as /v2/notes/{id}. The catch-alls that
+    // only answer 404 (ending in "/" or "{*rest}") count as unmatched.
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str)
+        .filter(|route| !route.ends_with('/') && !route.contains("{*"))
+        .unwrap_or("unmatched")
+        .to_string();
+
+    let mut response = next.run(request).await;
+    let elapsed = start.elapsed();
+    let status = response.status().as_u16();
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert("X-Request-Id", value);
+    }
+    record_request(&method, &route, status, elapsed.as_secs_f64());
+    tracing::info!(
+        target: "request",
+        time = %Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ"),
+        requestId = %request_id,
+        method = %method,
+        path = %path,
+        status,
+        ms = (elapsed.as_secs_f64() * 1000.0).round() as u64,
+    );
+    response
+}
+```
+
+The `.layer(...)` line that adds `log_requests` in `new_app` stays as it is. `MatchedPath` is the route that answered, such as `/v2/notes/{id}`, so no id ever reaches a label.
+
+```rust
+// src/main.rs: add these to the imports
+use tracing_subscriber::filter::{LevelFilter, filter_fn};
+use tracing_subscriber::prelude::*;
+```
+
+```rust
+// src/main.rs: above main
+// The request line is JSON with only the lesson's fields.
+// Every other message looks as it did before.
+fn start_logging() {
+    let requests = tracing_subscriber::fmt::layer()
+        .json()
+        .flatten_event(true)
+        .without_time()
+        .with_level(false)
+        .with_target(false)
+        .with_filter(filter_fn(|meta| meta.target() == "request"));
+    let others =
+        tracing_subscriber::fmt::layer().with_filter(filter_fn(|meta| meta.target() != "request"));
+    tracing_subscriber::registry()
+        .with(requests)
+        .with(others)
+        .with(LevelFilter::INFO)
+        .init();
+}
+```
+
+In `main`, replace `tracing_subscriber::fmt::init();` with `start_logging();`.
+
+</Code>
+
 The client may send its own `X-Request-Id` (for example, a front end that logs the same id). The code keeps it if it is at most 100 characters, and otherwise makes a new one.
 
 ### 2. Serve the numbers
@@ -368,6 +501,46 @@ The `prometheus/client_golang` library does this counting for you in a bigger ap
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app.rs
+// Prometheus's text format. A String answers as text/plain.
+async fn metrics_text() -> String {
+    let metrics = METRICS.lock().unwrap();
+    let mut lines = vec!["# TYPE http_requests_total counter".to_string()];
+    for (labels, count) in &metrics.requests {
+        lines.push(format!("http_requests_total{{{labels}}} {count}"));
+    }
+    lines.push("# TYPE http_request_duration_seconds histogram".to_string());
+    for (route, entry) in &metrics.durations {
+        let name = "http_request_duration_seconds";
+        for (limit, count) in DURATION_BUCKETS.iter().zip(entry.buckets) {
+            lines.push(format!(
+                r#"{name}_bucket{{route="{route}",le="{limit}"}} {count}"#
+            ));
+        }
+        let Histogram { sum, count, .. } = entry;
+        lines.push(format!(
+            r#"{name}_bucket{{route="{route}",le="+Inf"}} {count}"#
+        ));
+        lines.push(format!(r#"{name}_sum{{route="{route}"}} {sum}"#));
+        lines.push(format!(r#"{name}_count{{route="{route}"}} {count}"#));
+    }
+    lines.join("\n") + "\n"
+}
+```
+
+In `new_app`, next to `/health`:
+
+```rust
+.route("/metrics", get(metrics_text))
+```
+
+The `metrics` crate with `metrics-exporter-prometheus` does this counting for you in a bigger app.
+
+</Code>
+
 A **histogram** counts how many requests finished within each limit (`le` means "less than or equal"): 5 ms, 10 ms, 50 ms, and so on. A monitoring tool turns these counts into "95% of requests took under X".
 
 `/metrics` shows how busy your API is, so on a public server, protect it the way your host suggests (a private network, or a secret token) before relying on it.
@@ -379,6 +552,12 @@ When one request passes through several services (your API, a queue worker, anot
 <Only go>
 
 Go has no auto-instrumentation like this: you add wrappers such as `otelhttp` (the server and HTTP clients), `otelpgx` and `redisotel` in code.
+
+</Only>
+
+<Only rust>
+
+Rust has no auto-instrumentation like this: you add crates such as `tracing-opentelemetry` with `opentelemetry-otlp`, and `tower-http`'s `TraceLayer`, in code.
 
 </Only>
 
@@ -401,6 +580,12 @@ Request `GET /v2/notes/1` and `GET /v2/notes/999` (which doesn't exist), then lo
 <Only go>
 
 In Go the shared route is `/v2/notes/{id}`.
+
+</Only>
+
+<Only rust>
+
+In Rust the shared route is `/v2/notes/{id}` too.
 
 </Only>
 

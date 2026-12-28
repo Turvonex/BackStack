@@ -56,6 +56,15 @@ describe("tracks", () => {
     expect(res.body).toEqual({ track: "go" });
   });
 
+  it("PUT /me accepts rust", async () => {
+    const { cookie } = await signUp();
+    const put = await request(app).put("/api/v1/tracks/me").set("Cookie", cookie).send({ track: "rust" });
+    expect(put.status).toBe(200);
+    expect(put.body).toEqual({ track: "rust" });
+    const res = await request(app).get("/api/v1/tracks/me").set("Cookie", cookie);
+    expect(res.body).toEqual({ track: "rust" });
+  });
+
   it("PUT /me rejects other tracks", async () => {
     const { cookie } = await signUp();
     for (const body of [{ track: "ruby" }, {}, { track: 1 }]) {

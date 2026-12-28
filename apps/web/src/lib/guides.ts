@@ -8,7 +8,7 @@ import { findCodePairProblems } from "./tracks";
 export { guideHref, guideKey } from "./guideLinks";
 
 /** The languages every guide has code for. */
-export const GUIDE_LANGS: readonly Track[] = ["node", "python", "go"];
+export const GUIDE_LANGS: readonly Track[] = ["node", "python", "go", "rust"];
 
 /** The learner's track when guides carry it, else Node. */
 export const guideTrack = (t: Track | null | "unavailable"): Track =>

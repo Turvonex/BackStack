@@ -23,6 +23,12 @@ Do not set the plan when the browser lands on the success page: anyone can type 
 
 Start with the [Sessions](/guides/sessions) guide: its folder, server, `.env` and signed-in account, as they were at the end of that guide. If you went on to [Roles](/guides/roles) or [Access control](/guides/access-control) in that folder, put the Sessions server back and delete `auth.ts`, `auth.py` or `auth.go`. Add Stripe's library:
 
+<Only rust>
+
+In Rust, the file to delete is `src/auth.rs`.
+
+</Only>
+
 <Code node>
 
 ```bash
@@ -43,6 +49,15 @@ pip install stripe==17.2.0
 
 ```bash
 go get github.com/stripe/stripe-go/v87@v87.3.0
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo add async-stripe@0.41 --no-default-features --features runtime-tokio-hyper-rustls,checkout
+cargo add hmac@0.13
 ```
 
 </Code>
@@ -411,6 +426,215 @@ func stripeWebhook(w http.ResponseWriter, r *http.Request) {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/billing.rs
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::extract::rejection::BytesRejection;
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware;
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use hmac::{Hmac, KeyInit, Mac};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::Sha256;
+use stripe::{
+    CheckoutSession, CheckoutSessionMode, Client, CreateCheckoutSession,
+    CreateCheckoutSessionLineItems,
+};
+
+use crate::{AppError, AppState, SignedIn, require_csrf, require_login};
+
+fn env(name: &str, fallback: &str) -> String {
+    match std::env::var(name) {
+        Ok(value) if !value.is_empty() => value,
+        _ => fallback.to_string(),
+    }
+}
+
+// routes is called from main, after .env is loaded.
+pub fn routes(state: &AppState) -> Router<AppState> {
+    let key = env("STRIPE_SECRET_KEY", "");
+    if key.is_empty() {
+        eprintln!("Set STRIPE_SECRET_KEY");
+        std::process::exit(1);
+    }
+    let checkout_route = Router::new()
+        .route("/checkout", post(checkout))
+        .route_layer(middleware::from_fn(require_csrf))
+        .layer(Extension(Client::new(key)));
+
+    Router::new()
+        .route("/billing/plan", get(read_plan))
+        .merge(checkout_route)
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_login))
+        // Added after route_layer, so no sign-in: the signature is the check.
+        .route("/webhooks/stripe", post(stripe_webhook))
+}
+
+async fn checkout(
+    State(state): State<AppState>,
+    Extension(client): Extension<Client>,
+    Extension(current): Extension<SignedIn>,
+) -> Result<Json<Value>, AppError> {
+    let user_id: String = sqlx::query_scalar("select id::text from users where email = $1")
+        .bind(&current.email)
+        .fetch_one(&state.pool)
+        .await?;
+    let app_url = env("APP_URL", "http://localhost:3000");
+    let success_url = format!("{app_url}/billing/done");
+    let cancel_url = format!("{app_url}/billing");
+
+    // The server picks the price and the user. Nothing comes from the request body.
+    let params = CreateCheckoutSession {
+        mode: Some(CheckoutSessionMode::Subscription),
+        line_items: Some(vec![CreateCheckoutSessionLineItems {
+            price: Some(env("STRIPE_PRICE_ID", "")),
+            quantity: Some(1),
+            ..Default::default()
+        }]),
+        client_reference_id: Some(&user_id),
+        success_url: Some(&success_url),
+        cancel_url: Some(&cancel_url),
+        ..Default::default()
+    };
+    match CheckoutSession::create(&client, params).await {
+        Ok(session) => Ok(Json(json!({ "url": session.url }))),
+        Err(error) => {
+            eprintln!("{error}");
+            Err(AppError::new(
+                StatusCode::BAD_GATEWAY,
+                "Could not reach the payment service",
+            ))
+        }
+    }
+}
+
+async fn read_plan(
+    State(state): State<AppState>,
+    Extension(current): Extension<SignedIn>,
+) -> Result<Json<Value>, AppError> {
+    let plan: String = sqlx::query_scalar("select plan from users where email = $1")
+        .bind(current.email)
+        .fetch_one(&state.pool)
+        .await?;
+    Ok(Json(json!({ "plan": plan })))
+}
+
+// Stripe-Signature is "t=<time>,v1=<HMAC-SHA256 of time.body>".
+// It is refused when it is more than five minutes old.
+fn signature_is_valid(body: &[u8], header: &str, secret: &str) -> bool {
+    let mut time = None;
+    let mut signatures = Vec::new();
+    for part in header.split(',') {
+        match part.split_once('=') {
+            Some(("t", value)) => time = value.parse::<u64>().ok(),
+            Some(("v1", value)) => signatures.push(value),
+            _ => {}
+        }
+    }
+    let (Some(time), Ok(now)) = (time, SystemTime::now().duration_since(UNIX_EPOCH)) else {
+        return false;
+    };
+    if now.as_secs().saturating_sub(time) > 300 {
+        return false;
+    }
+    signatures.iter().any(|signature| {
+        let Ok(signature) = hex::decode(signature) else {
+            return false;
+        };
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("any key length works");
+        mac.update(format!("{time}.").as_bytes());
+        mac.update(body);
+        mac.verify_slice(&signature).is_ok() // compares in constant time
+    })
+}
+
+// A struct keeps the fields in this order.
+#[derive(Serialize)]
+struct WebhookAnswer {
+    received: bool,
+    duplicate: bool,
+}
+
+fn invalid_body() -> AppError {
+    AppError::new(StatusCode::BAD_REQUEST, "Invalid request body")
+}
+
+async fn stripe_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    // The exact bytes: the signature is over those.
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<WebhookAnswer>, AppError> {
+    let secret = env("STRIPE_WEBHOOK_SECRET", "");
+    if secret.is_empty() || secret == "whsec_..." {
+        let message = "Webhooks are not configured";
+        return Err(AppError::new(StatusCode::SERVICE_UNAVAILABLE, message));
+    }
+    let body = body.map_err(|_| invalid_body())?;
+    let signature = headers.get("Stripe-Signature");
+    let signature = signature.and_then(|value| value.to_str().ok());
+    if !signature_is_valid(&body, signature.unwrap_or_default(), &secret) {
+        let message = "Invalid signature";
+        return Err(AppError::new(StatusCode::UNAUTHORIZED, message));
+    }
+    let event: Value = serde_json::from_slice(&body).map_err(|_| invalid_body())?;
+    if !event.is_object() {
+        return Err(invalid_body());
+    }
+    // A missing or null part reads as "".
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let (id, kind) = (text(&event["id"]), text(&event["type"]));
+    let session = &event["data"]["object"];
+    let user_id = text(&session["client_reference_id"]);
+
+    // One transaction: the event is marked as handled only if the plan change is saved too.
+    // Returning early drops it, which rolls it back.
+    let mut tx = state.pool.begin().await?;
+    let inserted = sqlx::query(
+        "insert into processed_events (id, type) values ($1, $2) on conflict (id) do nothing",
+    )
+    .bind(&id)
+    .bind(&kind)
+    .execute(&mut *tx)
+    .await?;
+    let first = inserted.rows_affected() == 1;
+
+    // Some bank payments complete as "unpaid" and succeed days later.
+    let completed = matches!(
+        kind.as_str(),
+        "checkout.session.completed" | "checkout.session.async_payment_succeeded"
+    );
+    let is_user_id =
+        (1..=9).contains(&user_id.len()) && user_id.chars().all(|c| c.is_ascii_digit());
+    if first
+        && completed
+        && session["mode"] == "subscription"
+        && session["payment_status"] != "unpaid"
+        && is_user_id
+    {
+        sqlx::query("update users set plan = 'pro' where id = $1::int")
+            .bind(&user_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(Json(WebhookAnswer {
+        received: true,
+        duplicate: !first,
+    }))
+}
+```
+
+</Code>
+
 ## 4. Connect it to the server
 
 <Code node>
@@ -457,6 +681,20 @@ addBillingRoutes(mux)
 
 </Code>
 
+<Code rust>
+
+In `src/main.rs`, add `mod billing;` below the `use` lines, and one line in `main`, right after `.merge(signed_in)`:
+
+```rust
+// src/main.rs: below the use lines
+mod billing;
+
+// in main, after .merge(signed_in)
+.merge(billing::routes(&state))
+```
+
+</Code>
+
 Run the server:
 
 <Code node>
@@ -479,6 +717,14 @@ python main.py
 
 ```bash
 go run .
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo run
 ```
 
 </Code>
@@ -561,6 +807,36 @@ It gets its own folder, because one Go program has one `main`.
 
 </Code>
 
+<Code rust>
+
+```rust
+// examples/sign.rs
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
+
+fn main() {
+    dotenvy::dotenv().ok();
+    let file = std::env::args().nth(1).expect("name the event file");
+    let body = std::fs::read(file).expect("could not read the event file");
+    let secret = std::env::var("STRIPE_WEBHOOK_SECRET").unwrap_or_default();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is before 1970")
+        .as_secs();
+
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("any key length works");
+    mac.update(format!("{now}.").as_bytes());
+    mac.update(&body);
+    println!("t={now},v1={}", hex::encode(mac.finalize().into_bytes()));
+}
+```
+
+A file in `examples/` is a second program, so `cargo run` still starts the server.
+
+</Code>
+
 In your editor, make `event.json`. The `client_reference_id` is your account's id in the `users` table (`1` if it was the first):
 
 ```json
@@ -619,6 +895,22 @@ PowerShell:
 
 ```powershell
 $sig = go run ./sign event.json
+curl.exe -i -X POST http://localhost:3000/webhooks/stripe -H "Content-Type: application/json" -H "Stripe-Signature: $sig" --data-binary "@event.json"
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+SIG=$(cargo run -q --example sign event.json)
+curl -i -X POST http://localhost:3000/webhooks/stripe -H "Content-Type: application/json" -H "Stripe-Signature: $SIG" --data-binary "@event.json"
+```
+
+PowerShell:
+
+```powershell
+$sig = cargo run -q --example sign event.json
 curl.exe -i -X POST http://localhost:3000/webhooks/stripe -H "Content-Type: application/json" -H "Stripe-Signature: $sig" --data-binary "@event.json"
 ```
 

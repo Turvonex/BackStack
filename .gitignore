@@ -10,3 +10,6 @@ next-env.d.ts
 .neon
 .superpowers/
 packages/lab-cli/.tmp-tests/
+
+# cargo builds of the Rust reference solutions
+packages/challenges/solutions/*/rust/target/

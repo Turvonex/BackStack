@@ -29,7 +29,7 @@ describe("courseStats", () => {
     for (const l of lessons) tryIt += countTryIt(await readFile(path.join(root, "foundation", l.slug, "en.mdx"), "utf8"));
 
     expect(stats).toEqual({
-      languages: 3,
+      languages: 4,
       foundationLessons: lessons.filter((l) => l.order > 0).length,
       trackLessons: trackLessons.length,
       challenges: challenges.length,

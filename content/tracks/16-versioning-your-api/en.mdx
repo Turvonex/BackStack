@@ -356,6 +356,197 @@ func mountNotes(mux *http.ServeMux) {
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo add chrono@0.4
+cargo add sqlx@0.9 --features chrono
+```
+
+```rust
+// src/app.rs: the two axum::http lines at the top become these, and chrono is new
+use axum::http::header::{AUTHORIZATION, LINK};
+use axum::http::{HeaderValue, StatusCode};
+use chrono::{DateTime, Utc};
+```
+
+```rust
+// src/app.rs: these replace struct ListedRow, near the other types
+#[derive(sqlx::FromRow)]
+struct NoteRow {
+    id: i32,
+    text: String,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ListedRow {
+    #[sqlx(flatten)]
+    note: NoteRow,
+    created_us: i64,
+}
+
+#[derive(Serialize)]
+struct NoteV2 {
+    id: i32,
+    text: String,
+    #[serde(rename = "createdAt")]
+    created_at: String,
+}
+
+// untagged: a Presented is written as the note inside it, with no extra key.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Presented {
+    V1(Note),
+    V2(NoteV2),
+}
+
+// Version says which shape a notes router answers with.
+#[derive(Clone, Copy)]
+struct Version(u8);
+
+// present is the one place that decides the shape of a note.
+fn present(row: NoteRow, version: u8) -> Presented {
+    let NoteRow {
+        id,
+        text,
+        created_at,
+    } = row;
+    if version == 1 {
+        return Presented::V1(Note { id, text });
+    }
+    let created_at = created_at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    Presented::V2(NoteV2 {
+        id,
+        text,
+        created_at,
+    })
+}
+```
+
+Three small changes go with the new `ListedRow`:
+
+```rust
+// src/app.rs: in struct NotesPage
+    items: Vec<Presented>,
+
+// in encode_cursor
+        i: row.note.id,
+
+// in find_notes_page, the start of the SQL text
+        "select id, text, created_at, (extract(epoch from created_at) * 1000000)::bigint as created_us
+```
+
+Now replace the three old handlers `list_notes`, `create_note` and `read_note` with these:
+
+```rust
+// src/app.rs
+async fn list_notes(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    Extension(Version(version)): Extension<Version>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<NotesPage>, AppError> {
+    let (rows, next) = find_notes_page(&state.pool, user_id, &query).await?;
+    // an empty page is [] in JSON, never null
+    let items = rows
+        .into_iter()
+        .map(|row| present(row.note, version))
+        .collect();
+    Ok(Json(NotesPage { items, next }))
+}
+
+async fn create_note(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    Extension(Version(version)): Extension<Version>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<(StatusCode, Json<Presented>), AppError> {
+    let text = read_note_text(body)?;
+    let row = sqlx::query_as(
+        "insert into notes (user_id, text) values ($1, $2) returning id, text, created_at",
+    )
+    .bind(user_id)
+    .bind(text)
+    .fetch_one(&state.pool)
+    .await?;
+    Ok((StatusCode::CREATED, Json(present(row, version))))
+}
+
+async fn read_note(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    Extension(Version(version)): Extension<Version>,
+    Path(id): Path<String>,
+) -> Result<Json<Presented>, AppError> {
+    let id = parse_id(&id)?;
+    let row: Option<NoteRow> =
+        sqlx::query_as("select id, text, created_at from notes where id = $1 and user_id = $2")
+            .bind(id)
+            .bind(user_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    let not_there = || AppError::new(StatusCode::NOT_FOUND, "Note not found");
+    row.map(|row| Json(present(row, version)))
+        .ok_or_else(not_there)
+}
+```
+
+Add this above `new_app`:
+
+```rust
+// src/app.rs
+// Unix time (seconds) of 1 December 2026, the day v1 was deprecated
+const DEPRECATED_SINCE: &str = "@1796083200";
+const V1_SUNSET: &str = "Thu, 01 Jul 2027 00:00:00 GMT";
+
+// announce_v1 says that v1 is going away, on every answer it wraps.
+async fn announce_v1(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert("deprecation", HeaderValue::from_static(DEPRECATED_SINCE));
+    headers.insert("sunset", HeaderValue::from_static(V1_SUNSET));
+    let link = r#"</v2/notes>; rel="successor-version""#;
+    headers.insert(LINK, HeaderValue::from_static(link));
+    response
+}
+
+// notes_router builds the notes routes for one address and one version.
+fn notes_router(state: &AppState, prefix: &str, version: u8) -> Router<AppState> {
+    let one = format!("{prefix}/{{id}}");
+    Router::new()
+        .route(prefix, get(list_notes).post(create_note))
+        .route(&one, get(read_note).patch(update_note).delete(delete_note))
+        .route(&format!("{prefix}/"), get(not_found).post(not_found))
+        .route(&format!("{one}/"), get(not_found).post(not_found))
+        .route(&format!("{one}/{{*rest}}"), get(not_found).post(not_found))
+        .method_not_allowed_fallback(not_found)
+        .route_layer(Extension(Version(version)))
+        // added last, so it runs first: every path here needs a token
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_login))
+}
+
+fn mount_notes(state: &AppState) -> Router<AppState> {
+    // route_layer outside require_login, so even a 401 carries the headers
+    let v1 = |prefix| notes_router(state, prefix, 1).route_layer(middleware::from_fn(announce_v1));
+    Router::new()
+        // the old address still works, and is version 1
+        .merge(v1("/notes"))
+        .merge(v1("/v1/notes"))
+        .merge(notes_router(state, "/v2/notes", 2))
+}
+```
+
+In `new_app`, delete the old notes block: everything from the comment `// every path under /notes needs a token` down to the `route_layer` call of `let notes`. Then replace `.merge(notes)` with this line:
+
+```rust
+// src/app.rs
+.merge(mount_notes(&state))
+```
+
+</Code>
+
 <Only node>
 
 1. **`notesRouter(version)`** returns an Express **router**: a small group of routes that you mount under a path with `app.use(path, router)`. The routes inside are written as `/` and `/:id`; the path they are mounted under is added in front. Calling the function twice gives two separate routers with the same code and a different `version`.
@@ -382,6 +573,12 @@ func mountNotes(mux *http.ServeMux) {
 2. **`present(row, version)`** is the one place that decides the shape. Version 2 adds `createdAt`, written in UTC with milliseconds, as in the other tracks.
 3. **`mount`** registers a router for a path and everything under it. `/notes` stays, as version 1.
 4. **`announceV1`** wraps only the version 1 routers, outside the guard, so even a `401` carries the headers.
+
+</Only>
+
+<Only rust>
+
+`notes_router` builds the routes for one address, all behind `require_login`, and tells the handlers their version through `Extension`. `announce_v1` goes on the version 1 routers outside the guard, so even a `401` carries the headers.
 
 </Only>
 
@@ -507,6 +704,41 @@ func TestV2AddsCreatedAtAndHasNoDeprecationHeader(t *testing.T) {
 	if res.Header().Get("Deprecation") != "" {
 		t.Error("v2 is not deprecated")
 	}
+}
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app_test.rs: add at the end
+#[tokio::test]
+async fn v1_keeps_its_shape_and_announces_its_end() {
+    let pool = clean_tables().await;
+    let token = sign_up_and_log_in(&pool, "asha@example.com").await;
+    call(&pool, "POST", "/v1/notes", &token, r#"{"text":"buy rice"}"#).await;
+
+    let response = call(&pool, "GET", "/v1/notes", &token, "").await;
+    check(
+        &response,
+        200,
+        r#"{"items":[{"id":1,"text":"buy rice"}],"next":null}"#,
+    );
+    assert_eq!(response.headers()["deprecation"], "@1796083200");
+}
+
+#[tokio::test]
+async fn v2_adds_created_at_and_has_no_deprecation_header() {
+    let pool = clean_tables().await;
+    let token = sign_up_and_log_in(&pool, "asha@example.com").await;
+    call(&pool, "POST", "/v2/notes", &token, r#"{"text":"buy rice"}"#).await;
+
+    let response = call(&pool, "GET", "/v2/notes", &token, "").await;
+    let page: Value = serde_json::from_str(response.body()).unwrap();
+    let created_at = page["items"][0]["createdAt"].as_str().unwrap();
+    assert!(chrono::DateTime::parse_from_rfc3339(created_at).is_ok());
+    assert!(!response.headers().contains_key("deprecation"));
 }
 ```
 

@@ -474,6 +474,275 @@ func main() {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/main.rs
+use std::sync::Arc;
+
+use argon2::Argon2;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use subtle::ConstantTimeEq;
+
+const MAX_AGE: i64 = 30 * 24 * 60 * 60; // seconds
+
+#[derive(Clone)]
+struct AppState {
+    pool: PgPool,
+    // Checked when no account has the email, so both cases do the same work.
+    dummy_hash: Arc<str>,
+}
+
+#[derive(Deserialize)]
+struct Login {
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    password: String,
+}
+
+// Who is signed in, and the token they sent.
+#[derive(Clone)]
+struct SignedIn {
+    email: String,
+    token: String,
+}
+
+// Session is what sign-in and /me answer with.
+#[derive(Serialize)]
+struct Session {
+    email: String,
+    csrf: String,
+}
+
+struct AppError {
+    status: StatusCode,
+    message: String,
+}
+
+impl AppError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        AppError {
+            status,
+            message: message.into(),
+        }
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+// Any other error is a 500. The details stay in your log.
+impl<E: std::error::Error> From<E> for AppError {
+    fn from(error: E) -> Self {
+        eprintln!("{error}");
+        AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+    }
+}
+
+// Hashing is slow on purpose, so it runs on a thread where waiting is fine.
+async fn hash_password(password: String) -> Result<String, AppError> {
+    let hash = tokio::task::spawn_blocking(move || {
+        Argon2::default()
+            .hash_password(password.as_bytes())
+            .map(|hash| hash.to_string())
+    })
+    .await??;
+    Ok(hash)
+}
+
+async fn verify_password(password: String, stored: String) -> Result<bool, AppError> {
+    let matches = tokio::task::spawn_blocking(move || {
+        PasswordHash::new(&stored).map(|hash| {
+            Argon2::default()
+                .verify_password(password.as_bytes(), &hash)
+                .is_ok()
+        })
+    })
+    .await??;
+    Ok(matches)
+}
+
+fn hash(text: &str) -> String {
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+fn csrf_for(token: &str) -> String {
+    hash(&format!("csrf:{token}"))
+}
+
+// session_cookie builds a Set-Cookie header. A max age of 0 removes the cookie.
+fn session_cookie(value: &str, max_age: i64) -> String {
+    let mut cookie = format!("session={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax");
+    // Set COOKIE_SECURE=false only on your own computer, if your browser needs it.
+    if std::env::var("COOKIE_SECURE").as_deref() != Ok("false") {
+        cookie.push_str("; Secure");
+    }
+    cookie
+}
+
+fn token_from_cookie(headers: &HeaderMap) -> Option<&str> {
+    let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
+    cookies
+        .split(';')
+        .find_map(|cookie| cookie.trim().strip_prefix("session="))
+}
+
+async fn require_login(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    let token = token_from_cookie(request.headers())
+        .unwrap_or_default()
+        .to_string();
+    let email: Option<String> = sqlx::query_scalar(
+        "select u.email from sessions s join users u on u.id = s.user_id
+         where s.token_hash = $1 and s.expires_at > now()",
+    )
+    .bind(hash(&token))
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some(email) = email.filter(|_| !token.is_empty()) else {
+        let message = "Missing or invalid token";
+        return Err(AppError::new(StatusCode::UNAUTHORIZED, message));
+    };
+    request.extensions_mut().insert(SignedIn { email, token });
+    Ok(next.run(request).await)
+}
+
+// require_csrf is for routes that change data. It runs after require_login.
+async fn require_csrf(
+    Extension(current): Extension<SignedIn>,
+    request: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    let sent = request.headers().get("X-CSRF-Token");
+    let sent = sent.map(|value| value.as_bytes()).unwrap_or_default();
+    if !bool::from(sent.ct_eq(csrf_for(&current.token).as_bytes())) {
+        let message = "Missing or invalid CSRF token";
+        return Err(AppError::new(StatusCode::FORBIDDEN, message));
+    }
+    Ok(next.run(request).await)
+}
+
+fn invalid_body() -> AppError {
+    AppError::new(StatusCode::BAD_REQUEST, "Invalid request body")
+}
+
+async fn login(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<impl IntoResponse, AppError> {
+    let Ok(Json(body @ Value::Object(_))) = body else {
+        return Err(invalid_body());
+    };
+    let body: Login = serde_json::from_value(body).map_err(|_| invalid_body())?;
+    if body.email.is_empty() || body.password.is_empty() || body.password.chars().count() > 200 {
+        return Err(invalid_body());
+    }
+
+    let row: Option<(i32, String, String)> =
+        sqlx::query_as("select id, email, password_hash from users where email = $1")
+            .bind(body.email.trim().to_lowercase())
+            .fetch_optional(&state.pool)
+            .await?;
+    let (found, stored) = match row {
+        Some((id, email, stored)) => (Some((id, email)), stored),
+        None => (None, state.dummy_hash.to_string()),
+    };
+    let matches = verify_password(body.password, stored).await?;
+    let Some((id, email)) = found.filter(|_| matches) else {
+        let message = "Wrong email or password";
+        return Err(AppError::new(StatusCode::UNAUTHORIZED, message));
+    };
+
+    let token = hex::encode(rand::random::<[u8; 32]>());
+    sqlx::query(
+        "insert into sessions (token_hash, user_id, expires_at) values ($1, $2, now() + interval '30 days')",
+    )
+    .bind(hash(&token))
+    .bind(id)
+    .execute(&state.pool)
+    .await?;
+    let cookie = [(header::SET_COOKIE, session_cookie(&token, MAX_AGE))];
+    let csrf = csrf_for(&token);
+    Ok((cookie, Json(Session { email, csrf })))
+}
+
+async fn me(Extension(current): Extension<SignedIn>) -> Json<Session> {
+    Json(Session {
+        csrf: csrf_for(&current.token),
+        email: current.email,
+    })
+}
+
+async fn logout(
+    State(state): State<AppState>,
+    Extension(current): Extension<SignedIn>,
+) -> Result<impl IntoResponse, AppError> {
+    sqlx::query("delete from sessions where token_hash = $1")
+        .bind(hash(&current.token))
+        .execute(&state.pool)
+        .await?;
+    let cookie = [(header::SET_COOKIE, session_cookie("", 0))];
+    Ok((StatusCode::NO_CONTENT, cookie))
+}
+
+#[tokio::main]
+async fn main() {
+    dotenvy::dotenv().ok();
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL is not set");
+    let pool = PgPool::connect_lazy(&database_url).expect("DATABASE_URL is not valid");
+    let dummy_hash = hash_password("no account has this password".to_string())
+        .await
+        .unwrap_or_else(|_| panic!("could not make a password hash"));
+    let state = AppState {
+        pool,
+        dummy_hash: dummy_hash.into(),
+    };
+
+    // route_layer guards the routes above it. The login check is outermost, so it runs first.
+    let changes = Router::new()
+        .route("/logout", post(logout))
+        .route_layer(middleware::from_fn(require_csrf));
+    let signed_in = Router::new()
+        .route("/me", get(me))
+        .merge(changes)
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_login));
+    let app = Router::new()
+        .route("/login", post(login))
+        .merge(signed_in)
+        .layer(DefaultBodyLimit::max(100_000))
+        .with_state(state);
+
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .expect("could not listen on the port");
+    println!("Server listening on port {port}");
+    axum::serve(listener, app)
+        .await
+        .expect("the server stopped");
+}
+```
+
+</Code>
+
 ## 3. Run it
 
 <Code node>
@@ -496,6 +765,14 @@ python main.py
 
 ```bash
 go run .
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo run
 ```
 
 </Code>

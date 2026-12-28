@@ -19,6 +19,12 @@ shop/
 
 Code is shared between programs written in the same language. A JavaScript front end next to a Python or Go API still lives in the same repository, but shares nothing by import.
 
+<Only rust>
+
+The same goes for a Rust API.
+
+</Only>
+
 ## 1. The shared package
 
 It turns cents into a price to show. Create these files.
@@ -104,6 +110,27 @@ import "fmt"
 // FormatPrice turns cents into a price to show.
 func FormatPrice(cents int) string {
 	return fmt.Sprintf("$%.2f", float64(cents)/100)
+}
+```
+
+</Code>
+
+<Code rust>
+
+Cargo uses one crate per folder and a workspace file that joins them.
+
+```toml
+# Cargo.toml, in shop
+[workspace]
+resolver = "3"
+```
+
+```rust
+// packages/shared/src/lib.rs
+
+/// Turns cents into a price to show.
+pub fn format_price(cents: u32) -> String {
+    format!("${}.{:02}", cents / 100, cents % 100)
 }
 ```
 
@@ -223,6 +250,44 @@ func main() {
 
 </Code>
 
+<Code rust>
+
+```rust
+// apps/api/src/main.rs
+use axum::routing::get;
+use axum::{Json, Router};
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct Plan {
+    plan: &'static str,
+    price: String,
+}
+
+async fn plan() -> Json<Plan> {
+    Json(Plan {
+        plan: "Pro",
+        price: shared::format_price(900),
+    })
+}
+
+#[tokio::main]
+async fn main() {
+    let app = Router::new().route("/plan", get(plan));
+
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .expect("could not listen on the port");
+    println!("Server listening on port {port}");
+    axum::serve(listener, app)
+        .await
+        .expect("the server stopped");
+}
+```
+
+</Code>
+
 ## 3. Install and run, from the root
 
 <Code node>
@@ -258,6 +323,22 @@ go mod init shop/api
 cd ../..
 go work init ./apps/api ./packages/shared
 go run ./apps/api
+```
+
+</Code>
+
+<Code rust>
+
+Make the two crates, then join them. Run these in `shop`; `cargo init` keeps your files and lists each crate in `Cargo.toml`:
+
+```bash
+cargo init --lib --name shared packages/shared --vcs none
+cargo init --name api apps/api --vcs none
+cargo add --package api --path packages/shared
+cargo add --package api axum@0.8
+cargo add --package api serde@1.0 --features derive
+cargo add --package api tokio@1.55 --features macros,rt-multi-thread,net
+cargo run --package api
 ```
 
 </Code>
@@ -314,5 +395,11 @@ Commit `uv.lock`. In [CI](/learn/track/27-ci-with-github-actions), `python -m uv
 <Code go>
 
 Commit `go.work`. In [CI](/learn/track/27-ci-with-github-actions), name the modules you [test](/learn/track/12-testing-your-api): `go test ./apps/api/... ./packages/shared/...`. `go.work` is what finds `shop/shared`, so it needs no download and no `require` line in `go.mod`.
+
+</Code>
+
+<Code rust>
+
+Commit `Cargo.toml` and `Cargo.lock`, and keep `target/` out of Git. In [CI](/learn/track/27-ci-with-github-actions), `cargo test --workspace` [tests](/learn/track/12-testing-your-api) every crate. The `path` line in `apps/api/Cargo.toml` is what finds `shared`, so it needs no download.
 
 </Code>

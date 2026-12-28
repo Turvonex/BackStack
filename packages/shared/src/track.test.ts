@@ -46,9 +46,10 @@ describe("trackPutSchema", () => {
     expect(trackPutSchema.safeParse({ track: "node" }).success).toBe(true);
     expect(trackPutSchema.safeParse({ track: "python" }).success).toBe(true);
     expect(trackPutSchema.safeParse({ track: "go" }).success).toBe(true);
+    expect(trackPutSchema.safeParse({ track: "rust" }).success).toBe(true);
   });
-  it("TRACKS lists node, python and go in that order", () => {
-    expect(TRACKS).toEqual(["node", "python", "go"]);
+  it("TRACKS lists node, python, go and rust in that order", () => {
+    expect(TRACKS).toEqual(["node", "python", "go", "rust"]);
   });
   it("rejects a wrongly cased or unknown track", () => {
     expect(trackPutSchema.safeParse({ track: "Node" }).success).toBe(false);

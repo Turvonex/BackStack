@@ -85,6 +85,17 @@ go mod init todo-api
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo init
+cargo add axum@0.8 serde_json@1.0
+cargo add serde@1.0 --features derive
+cargo add tokio@1.55 --features macros,rt-multi-thread,net,sync
+```
+
+</Code>
+
 <Only ts>
 
 Copy `tsconfig.json` from your `hello` folder into this folder too.
@@ -363,6 +374,127 @@ func main() {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/main.rs
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::{Json, Router, routing::get};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+#[derive(Clone, Serialize)]
+struct Todo {
+    id: i32,
+    title: String,
+    done: bool,
+}
+
+// Requests run at the same time, so a lock guards the list.
+type Todos = Arc<Mutex<Vec<Todo>>>;
+
+// An error answer is a status and a JSON body.
+type Failure = (StatusCode, Json<Value>);
+
+fn failure(status: StatusCode, message: &str) -> Failure {
+    (status, Json(json!({ "error": message })))
+}
+
+// find_todo returns the position of the todo in the list.
+fn find_todo(todos: &[Todo], id_text: &str) -> Result<usize, Failure> {
+    let id = id_text.parse::<i32>().ok();
+    todos
+        .iter()
+        .position(|todo| Some(todo.id) == id)
+        .ok_or_else(|| failure(StatusCode::NOT_FOUND, "Todo not found"))
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+async fn list_todos(
+    State(todos): State<Todos>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Json<Vec<Todo>> {
+    let done = match query.get("done").map(String::as_str) {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => None,
+    };
+    let todos = todos.lock().await;
+    let matching = todos
+        .iter()
+        .filter(|todo| done.is_none_or(|done| todo.done == done))
+        .cloned()
+        .collect();
+    Json(matching)
+}
+
+async fn get_todo(
+    State(todos): State<Todos>,
+    Path(id): Path<String>,
+) -> Result<Json<Todo>, Failure> {
+    let todos = todos.lock().await;
+    let i = find_todo(&todos, &id)?;
+    Ok(Json(todos[i].clone()))
+}
+
+async fn not_implemented() -> Failure {
+    failure(StatusCode::NOT_IMPLEMENTED, "Not implemented yet")
+}
+
+async fn delete_todo(
+    State(todos): State<Todos>,
+    Path(id): Path<String>,
+) -> Result<Json<Todo>, Failure> {
+    let mut todos = todos.lock().await;
+    let i = find_todo(&todos, &id)?;
+    Ok(Json(todos.remove(i)))
+}
+
+#[tokio::main]
+async fn main() {
+    let todos: Todos = Arc::new(Mutex::new(vec![
+        Todo {
+            id: 1,
+            title: "Learn routes".to_string(),
+            done: true,
+        },
+        Todo {
+            id: 2,
+            title: "Build a todo API".to_string(),
+            done: false,
+        },
+    ]));
+
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/todos", get(list_todos).post(not_implemented))
+        .route(
+            "/todos/{id}",
+            get(get_todo).patch(not_implemented).delete(delete_todo),
+        )
+        .with_state(todos);
+
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .expect("could not listen on the port");
+    println!("Server listening on port {port}");
+    axum::serve(listener, app)
+        .await
+        .expect("the server stopped");
+}
+```
+
+</Code>
+
 The `/health` route is still there from T4. Now read the new parts.
 
 ## Path parameters
@@ -407,6 +539,13 @@ If you ask for `/todos/abc`, FastAPI cannot turn `abc` into a number and answers
 
 </Only>
 
+<Only rust>
+
+1. In `"/todos/{id}"`, `{id}` means "any value goes here". `Path(id)` gives it as text, and `parse` turns it into a number.
+2. `position` finds the todo and `remove` takes it out. The `Mutex` stops two requests changing the list at once, and `Arc` lets every request share it.
+
+</Only>
+
 ## A query parameter
 
 A **query parameter** comes after a `?` at the end of the URL, as `name=value`. It is for optional extras, such as a filter. `GET /todos` lists everything. `GET /todos?done=true` lists only the finished todos.
@@ -426,6 +565,12 @@ A **query parameter** comes after a `?` at the end of the URL, as `name=value`. 
 <Only go>
 
 `r.URL.Query().Get("done")` holds the text after `done=`, or `""` if there is none. Anything but `true` or `false` lists everything.
+
+</Only>
+
+<Only rust>
+
+`Query` gives the query string as a map of names to text. Anything but `true` or `false` lists everything.
 
 </Only>
 
@@ -456,6 +601,12 @@ You already know `200` (success) and `404` (not found) from T4. Two more appeare
 
 </Only>
 
+<Only rust>
+
+A handler returns either `Ok(...)` or an `Err` holding a status and a body. The `?` after `find_todo` returns that error at once.
+
+</Only>
+
 T7 covers status codes properly.
 
 ## Run it and call it
@@ -474,6 +625,12 @@ curl http://localhost:3000/todos
 <Only go>
 
 In Go, start the server with `go run .`.
+
+</Only>
+
+<Only rust>
+
+In Rust, start the server with `cargo run`.
 
 </Only>
 

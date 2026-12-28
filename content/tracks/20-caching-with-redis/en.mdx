@@ -91,6 +91,30 @@ return settings{port: readPort(), databaseURL: required("DATABASE_URL"), redisUR
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo add redis@1.8 --features tokio-comp,connection-manager
+cargo add chrono@0.4 --features serde
+```
+
+`connection-manager` keeps one connection and reconnects after a failure. `serde` lets a note's date be stored in the cache.
+
+```rust
+// src/config.rs: add to the Settings struct
+pub redis_url: String,
+```
+
+```rust
+// src/config.rs: in load_config, add this above Settings and add redis_url inside it
+let redis_url = match std::env::var("REDIS_URL") {
+    Ok(value) if !value.is_empty() => value,
+    _ => "redis://localhost:6379".to_string(),
+};
+```
+
+</Code>
+
 ### 3. Connect to Redis
 
 <Code node>
@@ -152,6 +176,42 @@ func openRedis(url string) error {
 if err := openRedis(config.redisURL); err != nil {
 	log.Fatal(err)
 }
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: with the other use lines
+use redis::AsyncCommands;
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+
+// src/app.rs: in AppState, add this field
+pub cache: ConnectionManager,
+
+// src/app.rs: add below open_pool
+// open_redis only reads the address: it connects when it is first used.
+pub fn open_redis(url: &str) -> redis::RedisResult<ConnectionManager> {
+    // One retry, so a request does not keep retrying while Redis is down.
+    let config = ConnectionManagerConfig::new().set_number_of_retries(1);
+    redis::Client::open(url)?.get_connection_manager_lazy(config)
+}
+```
+
+```rust
+// src/main.rs: add open_redis to the "use app::" line, create the cache
+// below the pool, and pass it to new_app
+let cache = open_redis(&config.redis_url).expect("REDIS_URL is not a valid address");
+
+axum::serve(
+    listener,
+    new_app(AppState {
+        pool,
+        config,
+        cache,
+    }),
+)
 ```
 
 </Code>
@@ -291,6 +351,61 @@ func readNote(version int) route {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app.rs: NoteRow also needs Serialize and Deserialize
+#[derive(Serialize, Deserialize, sqlx::FromRow)]
+struct NoteRow {
+    id: i32,
+    text: String,
+    created_at: DateTime<Utc>,
+}
+
+// src/app.rs: add above read_note
+// The owner is part of the key, so one user can never get another user's note.
+fn note_key(user_id: i32, id: i32) -> String {
+    format!("note:{user_id}:{id}")
+}
+
+// find_note returns a note and whether it came from the cache.
+async fn find_note(state: &AppState, user_id: i32, id: i32) -> Result<(NoteRow, bool), AppError> {
+    let mut cache = state.cache.clone();
+    let key = note_key(user_id, id);
+    let cached: Option<String> = cache.get(&key).await?;
+    if let Some(data) = cached {
+        return Ok((serde_json::from_str(&data)?, true));
+    }
+    let row: Option<NoteRow> =
+        sqlx::query_as("select id, text, created_at from notes where id = $1 and user_id = $2")
+            .bind(id)
+            .bind(user_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    let row = row.ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "Note not found"))?;
+    let _: () = cache.set_ex(&key, serde_json::to_string(&row)?, 60).await?;
+    Ok((row, false))
+}
+```
+
+Replace your `read_note` function:
+
+```rust
+async fn read_note(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    Extension(Version(version)): Extension<Version>,
+    Path(id): Path<String>,
+) -> Result<([(&'static str, &'static str); 1], Json<Presented>), AppError> {
+    let id = parse_id(&id)?;
+    let (row, hit) = find_note(&state, user_id, id).await?;
+    let cache_header = [("X-Cache", if hit { "HIT" } else { "MISS" })];
+    Ok((cache_header, Json(present(row, version))))
+}
+```
+
+</Code>
+
 ### 5. Delete the copy when the note changes
 
 In your `PATCH` and `DELETE` routes, add one line right after the database query:
@@ -319,6 +434,16 @@ In `updateNote` and `deleteNote`, add this after the `if` blocks that check the 
 if err := cache.Del(r.Context(), noteKey(userID(r), id)).Err(); err != nil {
 	return err
 }
+```
+
+</Code>
+
+<Code rust>
+
+In `update_note` and `delete_note`, add this right after the `.await?;` of the query:
+
+```rust
+let _: () = state.cache.clone().del(note_key(user_id, id)).await?;
 ```
 
 </Code>
@@ -374,6 +499,36 @@ if err := openRedis("redis://localhost:6379/1"); err != nil {
 if err := cache.FlushDB(context.Background()).Err(); err != nil {
 	t.Fatal(err)
 }
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/setup_test.rs: the use lines become
+use redis::aio::ConnectionManager;
+use sqlx::PgPool;
+
+use crate::app::{open_pool, open_redis};
+
+// src/setup_test.rs: add at the end
+// The tests use Redis database 1. Your server uses database 0.
+pub fn test_cache() -> ConnectionManager {
+    open_redis("redis://localhost:6379/1").expect("the test Redis address is not valid")
+}
+```
+
+```rust
+// src/app_test.rs: import test_cache with test_pool
+use crate::setup_test::{test_cache, test_pool};
+
+// src/app_test.rs: at the start of clean_tables
+let mut cache = test_cache();
+redis::cmd("FLUSHDB").exec_async(&mut cache).await.unwrap();
+
+// src/app_test.rs: in call, AppState gets the cache
+cache: test_cache(),
 ```
 
 </Code>

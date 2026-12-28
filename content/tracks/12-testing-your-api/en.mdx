@@ -47,6 +47,12 @@ Go needs no extra tools: the `testing` package runs your tests, and `net/http/ht
 
 </Only>
 
+<Only rust>
+
+In Rust, `cargo test` runs the tests. `tower`'s `oneshot` sends a request to your app without opening a port.
+
+</Only>
+
 Work in your T11 project folder, with the notes API from T11. Install the tools as development tools, because the finished server does not need them:
 
 <Code node>
@@ -69,6 +75,15 @@ pip install pytest httpx
 
 ```bash
 # nothing to install: testing and httptest come with Go
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo add tower@0.5 --dev --features util
+cargo add http-body-util@0.1 --dev
 ```
 
 </Code>
@@ -175,6 +190,88 @@ func main() {
 ```
 
 Start it as before: `go run .`. It behaves exactly as in T11.
+
+</Only>
+
+<Only rust>
+
+In Rust, `main.rs` becomes the start-up file only. Create `src/app.rs`, move everything from `main.rs` except `main` into it (keep the `use` lines), and make `AppState` public:
+
+```rust
+// src/app.rs
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: PgPool,
+}
+```
+
+Then add these two functions at the end of `app.rs`, which take over the pool and the router from `main`:
+
+```rust
+// src/app.rs: put these at the end
+// open_pool is "lazy": connections open when the first query needs one.
+pub fn open_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
+    PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(10))
+        .connect_lazy(database_url)
+}
+
+// new_app builds the router with every route, without listening.
+pub fn new_app(state: AppState) -> Router {
+    // every path under /notes needs a token
+    let notes = Router::new()
+        .route("/notes", get(list_notes).post(create_note))
+        .route("/notes/{id}", get(read_note))
+        .route("/notes/", get(not_found).post(not_found))
+        .route("/notes/{id}/", get(not_found).post(not_found))
+        .route("/notes/{id}/{*rest}", get(not_found).post(not_found))
+        .method_not_allowed_fallback(not_found)
+        // route_layer guards the routes above this line, not the ones below it
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_login));
+
+    Router::new()
+        .route("/health", get(health))
+        .route("/signup", post(signup))
+        .route("/login", post(login))
+        .merge(notes)
+        .fallback(not_found)
+        .method_not_allowed_fallback(not_found)
+        .layer(CatchPanicLayer::custom(handle_panic))
+        .with_state(state)
+}
+```
+
+```rust
+// src/main.rs
+mod app;
+#[cfg(test)]
+mod app_test;
+#[cfg(test)]
+mod setup_test;
+
+use app::{AppState, new_app, open_pool};
+
+#[tokio::main]
+async fn main() {
+    dotenvy::dotenv().ok(); // copies .env into the environment, if the file is there
+    let Ok(database_url) = std::env::var("DATABASE_URL") else {
+        eprintln!("DATABASE_URL is not set. Put it in your .env file.");
+        std::process::exit(1);
+    };
+    let pool = open_pool(&database_url).expect("DATABASE_URL is not a valid connection string");
+
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .expect("could not listen on the port");
+    println!("Server listening on port {port}");
+    axum::serve(listener, new_app(AppState { pool }))
+        .await
+        .expect("the server stopped");
+}
+```
+
+Start it as before: `cargo run`. The two `#[cfg(test)]` files are only read by `cargo test`, and you write them next.
 
 </Only>
 
@@ -322,6 +419,37 @@ It opens the pool with the URL from `.env.test`, and stops before anything is de
 
 </Only>
 
+<Only rust>
+
+In Rust, create `src/setup_test.rs`. It stops before anything is deleted if the URL in `.env.test` is missing or is the same text as the one in `.env`.
+
+```rust
+// src/setup_test.rs
+use sqlx::PgPool;
+
+use crate::app::open_pool;
+
+fn read_database_url(file: &str) -> Option<String> {
+    let values = dotenvy::from_path_iter(file).ok()?;
+    let found = values.flatten().find(|(key, _)| key == "DATABASE_URL");
+    found.map(|(_, url)| url)
+}
+
+// test_pool stops before anything is deleted if .env.test is not a separate database.
+pub fn test_pool() -> PgPool {
+    let test_url = read_database_url(".env.test")
+        .filter(|url| !url.is_empty())
+        .expect("Put DATABASE_URL of your TEST database in a file named .env.test");
+    assert!(
+        read_database_url(".env").as_ref() != Some(&test_url),
+        ".env.test points at the same database as .env. Tests delete all data, so use a separate database."
+    );
+    open_pool(&test_url).expect("DATABASE_URL in .env.test is not a valid connection string")
+}
+```
+
+</Only>
+
 ## Step 3: start every test from empty tables
 
 One statement empties all three tables:
@@ -347,6 +475,12 @@ That is the `clean_tables` fixture. `autouse=True` means pytest runs it before e
 <Only go>
 
 Here `cleanTables` in the test file runs that statement, and every test calls it first.
+
+</Only>
+
+<Only rust>
+
+Here `clean_tables` in the test file runs that statement, and every test calls it first.
 
 </Only>
 
@@ -615,6 +749,129 @@ func TestAnotherUsersNoteAnswers404(t *testing.T) {
 
 </Code>
 
+<Code rust>
+
+```rust
+// src/app_test.rs
+use axum::body::Body;
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::{Request, Response};
+use http_body_util::BodyExt;
+use serde_json::Value;
+use sqlx::PgPool;
+use tower::ServiceExt;
+
+use crate::app::{AppState, new_app};
+use crate::setup_test::test_pool;
+
+// clean_tables empties every table, so each test starts clean.
+async fn clean_tables() -> PgPool {
+    let pool = test_pool();
+    sqlx::query("truncate users, notes, sessions restart identity cascade")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool
+}
+
+// call sends one request to the app. An empty token is left out.
+async fn call(
+    pool: &PgPool,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: &str,
+) -> Response<String> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(CONTENT_TYPE, "application/json");
+    if !token.is_empty() {
+        request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let request = request.body(Body::from(body.to_string())).unwrap();
+    let app = new_app(AppState { pool: pool.clone() });
+    let (parts, body) = app.oneshot(request).await.unwrap().into_parts();
+    let bytes = body.collect().await.unwrap().to_bytes();
+    Response::from_parts(parts, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+// check fails the test if the status or the body is not the expected one.
+#[track_caller]
+fn check(response: &Response<String>, status: u16, body: &str) {
+    let got = (response.status().as_u16(), response.body().as_str());
+    assert_eq!(got, (status, body));
+}
+
+async fn sign_up_and_log_in(pool: &PgPool, email: &str) -> String {
+    let account =
+        format!(r#"{{"email":"{email}","password":"correct horse battery","name":"Test"}}"#);
+    call(pool, "POST", "/signup", "", &account).await;
+    let login = format!(r#"{{"email":"{email}","password":"correct horse battery"}}"#);
+    let response = call(pool, "POST", "/login", "", &login).await;
+    let answer: Value = serde_json::from_str(response.body()).unwrap();
+    answer["token"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn health_answers_200() {
+    let pool = clean_tables().await;
+    let response = call(&pool, "GET", "/health", "", "").await;
+    check(&response, 200, r#"{"status":"ok"}"#);
+}
+
+#[tokio::test]
+async fn signup_never_returns_the_password() {
+    let pool = clean_tables().await;
+    let account =
+        r#"{"email":"asha@example.com","password":"correct horse battery","name":"Asha"}"#;
+    let response = call(&pool, "POST", "/signup", "", account).await;
+    let expected = r#"{"id":1,"email":"asha@example.com","name":"Asha"}"#;
+    check(&response, 201, expected);
+}
+
+#[tokio::test]
+async fn signup_answers_409_for_a_used_email() {
+    let pool = clean_tables().await;
+    let account =
+        r#"{"email":"asha@example.com","password":"correct horse battery","name":"Asha"}"#;
+    call(&pool, "POST", "/signup", "", account).await;
+    let response = call(&pool, "POST", "/signup", "", account).await;
+    let expected = r#"{"error":"An account with this email already exists"}"#;
+    check(&response, 409, expected);
+}
+
+#[tokio::test]
+async fn notes_answers_401_without_a_token() {
+    let pool = clean_tables().await;
+    let response = call(&pool, "GET", "/notes", "", "").await;
+    check(&response, 401, r#"{"error":"Missing or invalid token"}"#);
+}
+
+#[tokio::test]
+async fn a_signed_in_user_can_save_and_list_a_note() {
+    let pool = clean_tables().await;
+    let token = sign_up_and_log_in(&pool, "asha@example.com").await;
+    let created = call(&pool, "POST", "/notes", &token, r#"{"text":"buy rice"}"#).await;
+    check(&created, 201, r#"{"id":1,"text":"buy rice"}"#);
+    let list = call(&pool, "GET", "/notes", &token, "").await;
+    check(&list, 200, r#"[{"id":1,"text":"buy rice"}]"#);
+}
+
+#[tokio::test]
+async fn another_users_note_answers_404() {
+    let pool = clean_tables().await;
+    let asha = sign_up_and_log_in(&pool, "asha@example.com").await;
+    let ben = sign_up_and_log_in(&pool, "ben@example.com").await;
+    call(&pool, "POST", "/notes", &asha, r#"{"text":"private"}"#).await;
+
+    let response = call(&pool, "GET", "/notes/1", &ben, "").await;
+    check(&response, 404, r#"{"error":"Note not found"}"#);
+}
+```
+
+</Code>
+
 <Only node>
 
 How to read it:
@@ -649,6 +906,13 @@ How to read it:
 
 </Only>
 
+<Only rust>
+
+- A **test** is an `async fn` marked `#[tokio::test]`, and `call` sends a request straight to the app with `oneshot`.
+- `check` uses `assert_eq!` on the status and the exact body text, so a wrong answer prints both sides.
+
+</Only>
+
 ## Run them
 
 <Code node>
@@ -675,11 +939,25 @@ go test -v
 
 </Code>
 
+<Code rust>
+
+```bash
+cargo test -- --test-threads=1
+```
+
+</Code>
+
 Run it in your project folder, where `.env.test` is. You should see six tests pass. Your own server, if it is running, is not touched, and the real database stays as it was.
 
 <Only go>
 
 `-v` lists each test with `PASS` or `FAIL`. All six should say `PASS`.
+
+</Only>
+
+<Only rust>
+
+`--test-threads=1` runs one test at a time, because all of them share one database. All six should say `ok`.
 
 </Only>
 
