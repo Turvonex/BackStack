@@ -182,23 +182,25 @@ Change the writes to fill only `body`:
 
 </Code>
 
+Your T30 `perf` program names the column too. Change its three queries the same way: `insert into notes (user_id, body, created_at)`, `select id, body as text, created_at`, and `delete from notes where body like 'seed note %'`.
+
 Commit, push: **deploy 3**. Once it's live, nothing uses `text` any more. Create `migrations/015_notes_drop_text.sql` and run it:
 
 ```sql
 alter table notes drop column text;
 ```
 
-Search your code for `text` in SQL (`grep -n "text" app.ts` / `main.py`) to make sure no query still names the column. The `"text"` in JSON and in `body as text` stays.
+Search your code for `text` in SQL (`grep -n "text" app.ts perf.ts` / `main.py perf.py`) to make sure no query still names the column. The `"text"` in JSON and in `body as text` stays.
 
 <Only go>
 
-In Go, that is `grep -n "text" app.go`.
+In Go, that is `grep -n "text" app.go perf/main.go`.
 
 </Only>
 
 <Only rust>
 
-In Rust, that is `grep -n "text" src/app.rs`.
+In Rust, that is `grep -n "text" src/app.rs src/bin/perf.rs`.
 
 </Only>
 
