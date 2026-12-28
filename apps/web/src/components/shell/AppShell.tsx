@@ -42,6 +42,8 @@ interface Props {
   /** The learner's Lab passes for the side panel; null when signed out or the API could not say. */
   labPasses?: PanelPass[] | null;
   sidebar: ReactNode;
+  /** The site menu bar (Learn, Lab, Guides), shown next to the logo on desktop. */
+  menubar?: ReactNode;
   children: ReactNode;
 }
 
@@ -54,7 +56,7 @@ interface Props {
  * while open, and focus goes back to the menu button afterwards.
  * The motion lives in globals.css (`.shell-*`).
  */
-export function AppShell({ lang, theme, collapsed, searchItems, signedOut, labPasses = null, sidebar, children }: Props) {
+export function AppShell({ lang, theme, collapsed, searchItems, signedOut, labPasses = null, sidebar, menubar = null, children }: Props) {
   const [isCollapsed, setIsCollapsed] = useState(collapsed);
   const [open, setOpen] = useState(false);
   const isDesktop = useIsDesktop();
@@ -171,6 +173,7 @@ export function AppShell({ lang, theme, collapsed, searchItems, signedOut, labPa
           <LogoMark />
           {t(lang, "brand")}
         </Link>
+        {menubar}
         <div className="flex flex-1 justify-end md:justify-center">
           <SearchPalette lang={lang} items={searchItems} signedOut={signedOut} />
         </div>
