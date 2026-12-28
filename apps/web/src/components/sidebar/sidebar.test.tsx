@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
+import * as SidebarRoot from "@animate-ui/react/primitives/sidebar";
 import type { LessonMeta, Track, TrackLessonMeta } from "@backstack/shared";
 
 vi.mock("next/navigation", () => ({
@@ -36,9 +37,38 @@ const signedIn: Session = { status: "signedIn", user };
 
 function render(session: Session, progress: Progress | null, list = lessons, community: string | null = null, track: Track | null = null) {
   return renderToStaticMarkup(
-    <Sidebar lang="en" session={session} progress={progress} lessons={list} track={track} trackLessons={trackLessons} community={community} />,
+    <SidebarRoot.Provider>
+      <Sidebar lang="en" session={session} progress={progress} lessons={list} track={track} trackLessons={trackLessons} community={community} />
+    </SidebarRoot.Provider>,
   );
 }
+
+const ICON = "group-data-[collapsible=icon]/side:";
+
+describe("Sidebar icon rail (Animate UI sidebar)", () => {
+  it("marks each headline link as a sidebar menu button, so the gliding highlight and the fold find it", () => {
+    const html = render({ status: "signedOut" }, null);
+    expect(html.match(/<a[^>]*data-sidebar="menu-button"/g)).toHaveLength(6);
+  });
+  it("shrinks links to their icon and fades the label in the rail, keeping the label as the link's name", () => {
+    const html = render({ status: "signedOut" }, null);
+    expect(html).toContain(`${ICON}size-8`);
+    expect(html).toMatch(new RegExp(`<span class="[^"]*${ICON.replace(/[[\]/]/g, "\\$&")}opacity-0[^"]*">Guides</span>`));
+  });
+  it("keeps the sign-in buttons' words for screen readers only in the rail", () => {
+    const html = render({ status: "signedOut" }, null);
+    expect(html).toContain(`${ICON}sr-only`);
+  });
+  it("gives a collapsed link a hover title, and an open one none", () => {
+    const closed = renderToStaticMarkup(
+      <SidebarRoot.Provider open={false}>
+        <Sidebar lang="en" session={{ status: "signedOut" }} progress={null} lessons={lessons} track={null} trackLessons={trackLessons} community={null} />
+      </SidebarRoot.Provider>,
+    );
+    expect(closed).toMatch(/<a[^>]*title="Guides"/);
+    expect(render({ status: "signedOut" }, null)).not.toMatch(/<a[^>]*title="Guides"/);
+  });
+});
 
 describe("Sidebar", () => {
   it("signed out offers sign-up and sign-in that come back to the current page", () => {
@@ -159,7 +189,9 @@ describe("account menu data", () => {
   it("never carries track quiz data to the client menu", () => {
     const quizLessons = trackLessons.map((l) => ({ ...l, quiz: [{ q: "SECRETQ", options: ["a", "b"], answer: 1, why: "SECRETWHY" }] }));
     const html = renderToStaticMarkup(
-      <Sidebar lang="en" session={signedIn} progress={{ completed: slugs.concat("track-t1"), skipped: [], streak: 1 }} lessons={lessons} track="node" trackLessons={quizLessons} community={null} />,
+      <SidebarRoot.Provider>
+        <Sidebar lang="en" session={signedIn} progress={{ completed: slugs.concat("track-t1"), skipped: [], streak: 1 }} lessons={lessons} track="node" trackLessons={quizLessons} community={null} />
+      </SidebarRoot.Provider>,
     );
     expect(html).not.toMatch(/SECRET|quiz|answer/);
   });

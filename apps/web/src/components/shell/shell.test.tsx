@@ -55,6 +55,9 @@ describe("AppShell", () => {
       <AppShell lang="en" theme="dark" collapsed searchItems={[]} signedOut sidebar={<nav>side</nav>}><p>page</p></AppShell>,
     );
     expect(html).toContain('data-collapsed="true"');
+    // Collapsed on desktop is the Animate UI icon rail, not a hidden column.
+    expect(html).toContain('data-collapsible="icon"');
+    expect(html).toContain("md:grid-cols-[3rem_1fr]");
     expect(html).toContain('aria-label="Toggle sidebar"');
     expect(html).toContain(">BackStack<");
     expect(html).toContain("Ctrl K");

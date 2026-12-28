@@ -4,6 +4,7 @@ import { CommunityLink } from "@/components/community/CommunityLink";
 import { t, type Lang } from "@/lib/i18n";
 import type { Progress } from "@/lib/session";
 import { continueTarget, trackLessonCount } from "@/lib/trackCourse";
+import { Highlight } from "@animate-ui/react/primitives/sidebar";
 import { AccountMenu, type TrackLine } from "./AccountMenu";
 import { Icon } from "./parts";
 import { AuthButtons, NavLink } from "./SidebarControls";
@@ -27,7 +28,9 @@ export function Sidebar({ lang, session, progress, lessons, track, trackLessons,
     ? { track, done: trackLessonCount(progress, trackLessons), total: trackLessons.length }
     : null;
   return (
-    <aside className="flex h-full w-full flex-col gap-0.5 overflow-y-auto border-r border-border bg-surface px-2.5 py-3 md:w-60">
+    <aside className="flex h-full w-full flex-col gap-0.5 overflow-x-hidden overflow-y-auto border-r border-border bg-surface px-2.5 py-3 transition-[padding] duration-(--animate-ui-sidebar-duration) ease-(--animate-ui-sidebar-easing) group-data-[collapsible=icon]/side:px-2">
+      {/* Animate UI's sidebar highlight: one hover surface glides from link to link. */}
+      <Highlight>
       <nav aria-label={t(lang, "nav.main")} className="flex flex-col gap-0.5">
         <NavLink href="/" index={0} icon={<Icon name="home" />}>{t(lang, "nav.home")}</NavLink>
         <NavLink href="/learn" index={1} icon={<Icon name="learn" />}>{t(lang, "nav.basics")}</NavLink>
@@ -36,10 +39,13 @@ export function Sidebar({ lang, session, progress, lessons, track, trackLessons,
         <NavLink href="/guides" index={4} icon={<Icon name="guides" />}>{t(lang, "nav.guides")}</NavLink>
         <NavLink href="/lab" index={5} icon={<Icon name="lab" />}>{t(lang, "nav.lab")}</NavLink>
       </nav>
+      </Highlight>
 
       <div className="flex-1" />
 
-      <CommunityLink lang={lang} url={community} variant="sidebar" />
+      <div className="group-data-[collapsible=icon]/side:hidden">
+        <CommunityLink lang={lang} url={community} variant="sidebar" />
+      </div>
 
       {session.status === "signedIn" ? (
         <AccountMenu lang={lang} user={session.user} progress={progress} lessons={lessons} next={next} trackLine={trackLine} />
@@ -47,7 +53,7 @@ export function Sidebar({ lang, session, progress, lessons, track, trackLessons,
         // Unknown = a sign-in cookie, but the API didn't answer (e.g. waking up): offer the buttons anyway, and say why.
         <div className="flex flex-col gap-0.5">
           {session.status === "unknown" ? (
-            <p role="status" className="px-2.5 pb-1 text-xs text-subtle">
+            <p role="status" className="px-2.5 pb-1 text-xs text-subtle group-data-[collapsible=icon]/side:sr-only">
               {t(lang, "sidebar.unreachable")}
             </p>
           ) : null}

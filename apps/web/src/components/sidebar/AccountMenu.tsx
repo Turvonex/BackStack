@@ -110,12 +110,12 @@ export function AccountMenu({
           <Ripple
             type="button"
             aria-label={`${t(lang, "account.menu")}: ${user.displayName}`}
-            className="ring-focus flex w-full items-center gap-2.5 rounded-[10px] p-2 text-left transition-colors duration-(--dur-fast) hover:bg-surface-2 data-[state=open]:bg-surface-2"
+            className="ring-focus flex w-full items-center gap-2.5 rounded-[10px] p-2 text-left transition-colors duration-(--dur-fast) hover:bg-surface-2 data-[state=open]:bg-surface-2 group-data-[collapsible=icon]/side:p-0.5"
           >
             <span aria-hidden="true" className="grid size-7 flex-none place-items-center rounded-full bg-fg text-xs font-bold text-bg">
               {initial(user.displayName, user.email)}
             </span>
-            <span className="min-w-0 text-[13px] leading-[1.3]" aria-hidden="true">
+            <span className="min-w-0 text-[13px] leading-[1.3] group-data-[collapsible=icon]/side:opacity-0" aria-hidden="true">
               <span className="block truncate">{user.displayName}</span>
               <span className="block truncate text-[11.5px] text-subtle">{user.email}</span>
             </span>

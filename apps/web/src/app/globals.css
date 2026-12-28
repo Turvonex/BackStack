@@ -341,24 +341,11 @@ body {
    hiding, so focus can move in straight away and hidden links leave the
    tab order. */
 @media (width >= 48rem) {
+  /* Collapsing narrows the column to the icon rail (Animate UI's sidebar). Width and the
+     labels' fade share its timing, from the --animate-ui-sidebar-* variables on the shell. */
   .shell-grid {
-    transition: grid-template-columns var(--dur-drawer) var(--ease-drawer);
-  }
-  .shell-side {
-    transition:
-      translate var(--dur-drawer) var(--ease-drawer),
-      opacity 250ms ease,
-      visibility 0s;
-  }
-  [data-collapsed="true"] .shell-side {
-    opacity: 0;
-    translate: -1.5rem 0;
-    visibility: hidden;
-    pointer-events: none;
-    transition:
-      translate var(--dur-drawer) var(--ease-drawer),
-      opacity 200ms ease,
-      visibility 0s linear var(--dur-drawer);
+    transition: grid-template-columns var(--animate-ui-sidebar-duration, var(--dur-drawer))
+      var(--animate-ui-sidebar-easing, var(--ease-drawer));
   }
 }
 @media (width < 48rem) {
@@ -412,7 +399,6 @@ body {
   .shell-side,
   .shell-scrim,
   .shell-link,
-  [data-collapsed] .shell-side,
   [data-drawer] .shell-side,
   [data-drawer] .shell-scrim,
   [data-drawer] .shell-link {
