@@ -12,6 +12,7 @@ import { Icon, LogoMark } from "../sidebar/parts";
 import { SearchPalette } from "./SearchPalette";
 import { ThemeButton } from "./ThemeButton";
 import { Ripple } from "@/components/ui/ripple";
+import { Provider as SidebarProvider } from "@animate-ui/react/primitives/sidebar";
 
 const SIDEBAR_ID = "sidebar";
 const PANEL_ID = "lab-panel";
@@ -49,8 +50,8 @@ interface Props {
 
 /**
  * The site frame: a sticky top bar (menu button, logo, search, theme) over the
- * sidebar and the page. The menu button collapses the sidebar column on
- * desktop (remembered in a cookie so the next server render matches) and opens
+ * sidebar and the page. The menu button folds the sidebar to an icon rail on
+ * desktop (Animate UI's sidebar; remembered in a cookie so the next server render matches) and opens
  * it as a drawer on phones. The drawer closes on the scrim, Escape, a link
  * click, a route change and growing past the breakpoint; Tab stays inside it
  * while open, and focus goes back to the menu button afterwards.
@@ -155,7 +156,17 @@ export function AppShell({ lang, theme, collapsed, searchItems, signedOut, labPa
 
   const label = t(lang, "shell.toggle");
   return (
-    <div data-collapsed={isCollapsed ? "true" : "false"} data-drawer={open ? "open" : "closed"}>
+    // Animate UI's sidebar provider: it times the fold (the CSS reads its --animate-ui-sidebar-* variables),
+    // and Ctrl+B / Cmd+B toggles the rail on desktop.
+    <SidebarProvider
+      open={!isCollapsed}
+      onOpenChange={(next) => {
+        setIsCollapsed(!next);
+        saveSidebarCollapsed(!next);
+      }}
+      data-collapsed={isCollapsed ? "true" : "false"}
+      data-drawer={open ? "open" : "closed"}
+    >
       <header className="sticky top-0 z-40 flex h-14 items-center gap-2 border-b border-border bg-bg px-3 md:px-4">
         <Ripple
           ref={buttonRef}
@@ -192,7 +203,7 @@ export function AppShell({ lang, theme, collapsed, searchItems, signedOut, labPa
         <ThemeButton lang={lang} theme={theme} />
       </header>
 
-      <div className={`shell-grid md:grid ${isCollapsed ? "md:grid-cols-[0_1fr]" : "md:grid-cols-[15rem_1fr]"}`}>
+      <div className={`shell-grid md:grid ${isCollapsed ? "md:grid-cols-[3rem_1fr]" : "md:grid-cols-[15rem_1fr]"}`}>
         <div aria-hidden="true" onClick={() => setOpen(false)} className="shell-scrim fixed inset-x-0 top-14 bottom-0 z-30 bg-black/45 md:hidden" />
         <div
           ref={drawerRef}
@@ -202,8 +213,11 @@ export function AppShell({ lang, theme, collapsed, searchItems, signedOut, labPa
           aria-label={open ? t(lang, "sidebar.menu") : undefined}
           // A link to the page already shown changes no route, so close on any link click too.
           onClick={(e) => open && (e.target as Element).closest("a[href]") && setOpen(false)}
+          // Collapsed on desktop = Animate UI's icon rail: links keep their icons, labels fold away.
+          data-collapsible={isDesktop && isCollapsed ? "icon" : ""}
+          data-state={isCollapsed ? "collapsed" : "expanded"}
           className={
-            "shell-side " +
+            "shell-side group/side " +
             "max-md:fixed max-md:top-14 max-md:bottom-0 max-md:left-0 max-md:z-30 max-md:w-72 max-md:max-w-[85vw] " +
             "max-md:shadow-[24px_0_48px_-24px_rgb(0_0_0/0.45)] " +
             "md:sticky md:top-14 md:h-[calc(100dvh-3.5rem)] md:min-w-0 md:overflow-hidden"
@@ -224,6 +238,6 @@ export function AppShell({ lang, theme, collapsed, searchItems, signedOut, labPa
           }}
         />
       </div>
-    </div>
+    </SidebarProvider>
   );
 }
