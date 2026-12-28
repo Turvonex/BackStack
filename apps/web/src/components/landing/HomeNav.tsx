@@ -26,7 +26,7 @@ export function LogoMark({ className = "" }: { className?: string }) {
   );
 }
 
-export function HomeNav({ lang, theme, session }: { lang: Lang; theme: Theme; session: Session }) {
+export function HomeNav({ lang, theme, session, menubar = null }: { lang: Lang; theme: Theme; session: Session; menubar?: React.ReactNode }) {
   return (
     <header className="sticky top-0 z-30 border-b border-border bg-bg/80 backdrop-blur-md">
       <nav aria-label="Main" className="mx-auto flex h-14 max-w-6xl items-center gap-2 px-3 min-[360px]:gap-3 min-[360px]:px-4 sm:gap-7 sm:px-5">
@@ -34,7 +34,9 @@ export function HomeNav({ lang, theme, session }: { lang: Lang; theme: Theme; se
         <Link href="/" className="ring-focus rounded" aria-label="BackStack home">
           <Wordmark compact />
         </Link>
-        <ul className="hidden items-center gap-5 text-sm text-muted sm:flex">
+        {/* Desktop: the menu bar. Between phone and desktop widths: plain links. */}
+        {menubar}
+        <ul className={`hidden items-center gap-5 text-sm text-muted sm:flex ${menubar ? "md:hidden" : ""}`}>
           <li><Link href="/learn" className="ring-focus rounded hover:text-fg">Learn</Link></li>
           <li><Link href="/lab" className="ring-focus rounded hover:text-fg">Lab</Link></li>
           <li className="flex items-center gap-1.5">

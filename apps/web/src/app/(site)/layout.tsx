@@ -9,17 +9,20 @@ import { getProgress, getSession, getTrack } from "@/lib/session";
 import { listTrackLessonsOrEmpty } from "@/lib/tracks";
 import { AppShell } from "@/components/shell/AppShell";
 import { Sidebar } from "@/components/sidebar/Sidebar";
+import { SiteMenubar } from "@/components/shell/SiteMenubar";
+import { menubarData } from "@/lib/menubar";
 import { PAGE_NAV } from "@/components/ui/Button";
 
 /** Every page except the home page: the top bar, the sidebar and the page area. */
 export default async function SiteLayout({ children }: { children: React.ReactNode }) {
   // The lessons and guides feed the search palette for everyone.
-  const [{ lang, theme, sidebarCollapsed }, session, lessons, allTrackLessons, guides] = await Promise.all([
+  const [{ lang, theme, sidebarCollapsed }, session, lessons, allTrackLessons, guides, menu] = await Promise.all([
     getPrefs(),
     getSession(),
     listLessonsOrEmpty(),
     listTrackLessonsOrEmpty(),
     listGuidesOrEmpty(),
+    menubarData(),
   ]);
   // Course progress only shows when signed in; skip the extra work otherwise.
   const signedIn = session.status === "signedIn";
@@ -37,6 +40,7 @@ export default async function SiteLayout({ children }: { children: React.ReactNo
       signedOut={session.status === "signedOut"}
       labPasses={labPasses}
       sidebar={<Sidebar lang={lang} session={session} progress={progress} lessons={lessons} track={track} trackLessons={trackLessons} community={communityUrl()} />}
+      menubar={<SiteMenubar lang={lang} guides={menu.guides} challenges={menu.challenges} className="ml-2" />}
     >
       {/* Crossfade (the "page" class in globals.css) only for navigations tagged
           PAGE_NAV via <Link transitionTypes>; untyped transitions such as

@@ -4,6 +4,8 @@ import { listLessons } from "@/lib/content";
 import { courseStats } from "@/lib/courseStats";
 import { t } from "@/lib/i18n";
 import { heroAction } from "@/lib/landing";
+import { menubarData } from "@/lib/menubar";
+import { SiteMenubar } from "@/components/shell/SiteMenubar";
 import { getPrefs } from "@/lib/prefsServer";
 import { getProgress, getSession } from "@/lib/session";
 import { taskDemo } from "@/lib/taskDemo";
@@ -22,7 +24,7 @@ export const metadata: Metadata = { alternates: { canonical: "/" }, openGraph: {
 
 /** The home page. It has its own thin nav instead of the sidebar every other page uses. */
 export default async function Home() {
-  const [{ lang, theme }, session, lessons, stats] = await Promise.all([getPrefs(), getSession(), listLessons(), courseStats()]);
+  const [{ lang, theme }, session, lessons, stats, menu] = await Promise.all([getPrefs(), getSession(), listLessons(), courseStats(), menubarData()]);
   // Progress only exists for a signed-in visitor; skip the request otherwise.
   const progress = session.status === "signedIn" ? await getProgress() : null;
   const action = heroAction(session, progress, lessons);
@@ -34,7 +36,7 @@ export default async function Home() {
   const solve = { slug: solved.slug, checks: solved.steps.map((st) => st.name) };
   return (
     <>
-      <HomeNav lang={lang} theme={theme} session={session} />
+      <HomeNav lang={lang} theme={theme} session={session} menubar={<SiteMenubar lang={lang} guides={menu.guides} challenges={menu.challenges} />} />
       <main>
         <Hero action={action} actionLabel={actionLabel} />
         <RollingWindows stats={stats} />
