@@ -20,9 +20,10 @@ describe("trackLessonMetaSchema", () => {
   it("accepts sections 7 and 8", () => {
     expect(trackLessonMetaSchema.safeParse({ ...valid, section: 7 }).success).toBe(true);
     expect(trackLessonMetaSchema.safeParse({ ...valid, section: 8 }).success).toBe(true);
+    expect(trackLessonMetaSchema.safeParse({ ...valid, section: 9 }).success).toBe(true);
   });
-  it("rejects a section outside 1..8", () => {
-    expect(trackLessonMetaSchema.safeParse({ ...valid, section: 9 }).success).toBe(false);
+  it("rejects a section outside 1..9", () => {
+    expect(trackLessonMetaSchema.safeParse({ ...valid, section: 10 }).success).toBe(false);
     expect(trackLessonMetaSchema.safeParse({ ...valid, section: 0 }).success).toBe(false);
   });
   it("rejects a quiz with 1 question", () => {

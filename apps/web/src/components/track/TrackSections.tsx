@@ -6,7 +6,7 @@ import { t, type Lang } from "@/lib/i18n";
 import type { Progress } from "@/lib/session";
 import { asTrackProgress, SECTION_KEYS, trackHref, trackKey } from "@/lib/trackCourse";
 
-const SECTIONS = [1, 2, 3, 4, 5, 6, 7, 8] as const;
+const SECTIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
 
 /** The track's lessons grouped under their section headings. With `openId`, each section folds and only that one starts open. */
 export function TrackSections({
