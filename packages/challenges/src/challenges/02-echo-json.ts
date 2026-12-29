@@ -128,11 +128,11 @@ export const echoJson: Challenge = {
       request: {
         method: "POST",
         path: "/echo",
-        body: { name: "Asha", tags: ["a", "b"], n: 3, nested: { ok: true } },
+        body: { name: "demo", tags: ["a", "b"], n: 3, nested: { ok: true } },
       },
       expect: {
         status: 200,
-        body: [{ path: "", equals: { name: "Asha", tags: ["a", "b"], n: 3, nested: { ok: true } } }],
+        body: [{ path: "", equals: { name: "demo", tags: ["a", "b"], n: 3, nested: { ok: true } } }],
       },
     },
     {

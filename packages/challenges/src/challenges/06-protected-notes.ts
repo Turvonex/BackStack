@@ -34,7 +34,7 @@ create table sessions (
       request: {
         method: "POST",
         path: "/signup",
-        body: { email: "asha-{{rand}}@example.com", password: "correct-horse-1", name: "Asha" },
+        body: { email: "demo-{{rand}}@example.com", password: "correct-horse-1", name: "Demo" },
       },
       expect: { status: 201 },
     },
@@ -44,20 +44,20 @@ create table sessions (
       request: {
         method: "POST",
         path: "/signup",
-        body: { email: "asha-{{rand}}@example.com", password: "correct-horse-1", name: "Asha" },
+        body: { email: "demo-{{rand}}@example.com", password: "correct-horse-1", name: "Demo" },
       },
       expect: { status: 409 },
     },
     {
       kind: "http",
       name: "A wrong password answers 401",
-      request: { method: "POST", path: "/login", body: { email: "asha-{{rand}}@example.com", password: "not-the-password" } },
+      request: { method: "POST", path: "/login", body: { email: "demo-{{rand}}@example.com", password: "not-the-password" } },
       expect: { status: 401 },
     },
     {
       kind: "http",
       name: "POST /login answers 200 with a token",
-      request: { method: "POST", path: "/login", body: { email: "asha-{{rand}}@example.com", password: "correct-horse-1" } },
+      request: { method: "POST", path: "/login", body: { email: "demo-{{rand}}@example.com", password: "correct-horse-1" } },
       expect: { status: 200, body: [{ path: "token", type: "string" }] },
       save: { token: "token" },
     },
