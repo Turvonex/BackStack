@@ -171,7 +171,7 @@ describe("findCodePairProblems", () => {
 });
 
 // Section 9, "Production patterns": each lesson is added here as it is written.
-const SECTION_9 = ["40-sessions-vs-tokens"];
+const SECTION_9 = ["40-sessions-vs-tokens", "41-soft-delete-and-audit-logs"];
 
 describe("repository content", () => {
   let lessons: Awaited<ReturnType<typeof listTrackLessons>> = [];

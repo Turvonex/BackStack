@@ -1,0 +1,691 @@
+---
+slug: "41-soft-delete-and-audit-logs"
+order: 41
+section: 9
+title:
+  en: "Soft delete and audit logs"
+summary: "Make DELETE hide a note instead of erasing it, let the owner restore it for 30 days, and record every change in an append-only audit log that admins can read."
+estimatedMinutes: 25
+quiz:
+  - q: "Why set deleted_at instead of deleting the row?"
+    options: ["It's faster","The note can be restored, and the history stays intact; the cost is that every read must skip deleted rows","Postgres can't delete rows that have an index"]
+    answer: 1
+    why: "One forgotten `deleted_at is null` brings a deleted note back, which is why this lesson lists every query."
+  - q: "A user asks you to erase their data. Is a soft delete enough?"
+    options: ["Yes, the note is hidden","No: the rows are still in the database, so you need a real delete, including note text kept in the audit log","Only if the cache is cleared"]
+    answer: 1
+    why: "Hidden is not erased. T43 adds the job that deletes old soft-deleted notes for good."
+  - q: "Why is the audit log append-only?"
+    options: ["Updates are slow on jsonb","A log that can be edited proves nothing about what really happened","Postgres doesn't allow updates on serial ids"]
+    answer: 1
+    why: "Nothing in the API updates or deletes audit rows. For more safety, give the API's database role only INSERT and SELECT on the table."
+---
+
+**Goal:** `DELETE /v2/notes/:id` hides a note instead of erasing it, `POST /v2/notes/:id/restore` brings it back within 30 days, and every create, update, delete and restore writes a row to `audit_log`, which admins read at `GET /admin/audit`.
+
+## Steps
+
+### 1. Add the column and the log table
+
+Create `migrations/017_soft_delete_and_audit.sql`:
+
+```sql
+alter table notes add column deleted_at timestamptz;
+create index notes_live_idx on notes (user_id, created_at, id) where deleted_at is null;
+
+create table audit_log (
+  id serial primary key,
+  user_id integer references users(id) on delete set null,
+  action text not null,
+  entity text not null,
+  entity_id integer not null,
+  at timestamptz not null default now(),
+  details jsonb not null default '{}'
+);
+```
+
+The partial index covers only notes that aren't deleted, so the list stays fast as deleted rows pile up. Run it against both databases, as in T19:
+
+<Only node>
+
+```bash
+npx tsx --env-file=.env migrate.ts
+npx tsx --env-file=.env.test migrate.ts
+```
+
+</Only>
+
+<Only python>
+
+```bash
+python migrate.py
+python migrate.py --env .env.test
+```
+
+</Only>
+
+<Only go>
+
+```bash
+go run ./migrate
+go run ./migrate --env .env.test
+```
+
+</Only>
+
+<Only rust>
+
+```bash
+cargo run --bin migrate
+cargo run --bin migrate -- --env .env.test
+```
+
+</Only>
+
+### 2. Skip deleted notes everywhere
+
+Start with the list. Search (T28) goes through it too:
+
+<Code node>
+
+```ts
+// app.ts: in listNotes, the first line of the where clause
+let where = "user_id = $1 and deleted_at is null";
+```
+
+</Code>
+
+<Code python>
+
+```python
+# main.py: in find_notes_page, the first line of the where clause
+    where = "user_id = %s and deleted_at is null"
+```
+
+</Code>
+
+<Code go>
+
+```go
+// app.go: in findNotesPage, the first line of the where clause
+where := "user_id = $1 and deleted_at is null"
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: in find_notes_page, right after sql.push_bind(user_id);
+sql.push(" and deleted_at is null");
+```
+
+</Code>
+
+Then add `and deleted_at is null` right after the `user_id` condition in every other query that reads or changes one note: the one in `findNote` / `find_note`, the `PATCH` route, the pin route (T29) and both attachment queries (T22). Publish (T24) reads through `findNote`, so it's covered.
+
+### 3. Write the audit helper
+
+Every change goes through one function, and nothing ever updates or deletes an audit row.
+
+<Code node>
+
+```ts
+// app.ts: near the other helpers
+async function audit(db: Pool | PoolClient, userId: number, action: string, noteId: number, details: object = {}) {
+  await db.query(
+    "insert into audit_log (user_id, action, entity, entity_id, details) values ($1, $2, 'note', $3, $4)",
+    [userId, action, noteId, details],
+  );
+}
+```
+
+</Code>
+
+<Code python>
+
+```python
+# main.py: near the other helpers
+def audit(conn, user_id: int, action: str, note_id: int, details: dict | None = None) -> None:
+    conn.execute(
+        "insert into audit_log (user_id, action, entity, entity_id, details) values (%s, %s, 'note', %s, %s)",
+        (user_id, action, note_id, Jsonb(details or {})),
+    )
+```
+
+</Code>
+
+<Code go>
+
+```go
+// app.go: near the other helpers (execer is from T40)
+func audit(ctx context.Context, db execer, userID int, action string, noteID int, details any) error {
+	_, err := db.Exec(ctx,
+		"insert into audit_log (user_id, action, entity, entity_id, details) values ($1, $2, 'note', $3, $4)",
+		userID, action, noteID, details,
+	)
+	return err
+}
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: near the other helpers. It takes the pool or a transaction.
+async fn audit<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    user_id: i32,
+    action: &str,
+    note_id: i32,
+    details: Value,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "insert into audit_log (user_id, action, entity, entity_id, details) values ($1, $2, 'note', $3, $4)",
+    )
+    .bind(user_id)
+    .bind(action)
+    .bind(note_id)
+    .bind(sqlx::types::Json(details))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+```
+
+</Code>
+
+### 4. Soft delete and restore
+
+`DELETE` now sets `deleted_at` and still clears the T20 cache entry. Restore works only on a note deleted less than 30 days ago.
+
+<Code node>
+
+```ts
+// app.ts: in notesRouter, replace the DELETE route
+router.delete("/:id", async (req, res) => {
+  const id = parseId(req.params.id);
+  const userId = res.locals.userId;
+  const result = await pool.query(
+    "update notes set deleted_at = now() where id = $1 and user_id = $2 and deleted_at is null returning id",
+    [id, userId],
+  );
+  if (result.rows.length === 0) {
+    throw new HttpError(404, "Note not found");
+  }
+  await audit(pool, userId, "delete", id);
+  await redis.del(`note:${userId}:${id}`);
+  res.status(204).end();
+});
+
+router.post("/:id/restore", async (req, res) => {
+  const id = parseId(req.params.id);
+  const userId = res.locals.userId;
+  const result = await pool.query<NoteRow>(
+    `update notes set deleted_at = null
+     where id = $1 and user_id = $2 and deleted_at > now() - interval '30 days'
+     returning id, body as text, created_at`,
+    [id, userId],
+  );
+  if (result.rows.length === 0) {
+    throw new HttpError(404, "Note not found");
+  }
+  await audit(pool, userId, "restore", id);
+  res.json(present(result.rows[0], version));
+});
+```
+
+</Code>
+
+<Code python>
+
+```python
+    # main.py: in notes_router, replace the DELETE route
+    @router.delete("/{note_id}", status_code=204)
+    def delete_note(note_id: int, user_id: Annotated[int, Depends(current_user_id)]):
+        with connect() as conn:
+            row = conn.execute(
+                "update notes set deleted_at = now() where id = %s and user_id = %s and deleted_at is null returning id",
+                (note_id, user_id),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Note not found")
+            audit(conn, user_id, "delete", note_id)
+        redis_client.delete(f"note:{user_id}:{note_id}")
+
+    @router.post("/{note_id}/restore")
+    def restore_note(note_id: int, user_id: Annotated[int, Depends(current_user_id)]):
+        with connect() as conn:
+            row = conn.execute(
+                "update notes set deleted_at = null "
+                "where id = %s and user_id = %s and deleted_at > now() - interval '30 days' "
+                "returning id, body as text, created_at",
+                (note_id, user_id),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Note not found")
+            audit(conn, user_id, "restore", note_id)
+        return present(row, version)
+```
+
+</Code>
+
+<Code go>
+
+```go
+// app.go: replace deleteNote
+func deleteNote(w http.ResponseWriter, r *http.Request) error {
+	id, err := parseID(r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	owner := userID(r)
+	err = pool.QueryRow(r.Context(),
+		"update notes set deleted_at = now() where id = $1 and user_id = $2 and deleted_at is null returning id",
+		id, owner,
+	).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return httpError{http.StatusNotFound, "Note not found"}
+	}
+	if err != nil {
+		return err
+	}
+	if err := audit(r.Context(), pool, owner, "delete", id, map[string]string{}); err != nil {
+		return err
+	}
+	if err := cache.Del(r.Context(), noteKey(owner, id)).Err(); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func restoreNote(version int) route {
+	return func(w http.ResponseWriter, r *http.Request) error {
+		id, err := parseID(r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		owner := userID(r)
+		var row noteRow
+		err = pool.QueryRow(r.Context(),
+			`update notes set deleted_at = null
+			 where id = $1 and user_id = $2 and deleted_at > now() - interval '30 days'
+			 returning id, body as text, created_at`,
+			id, owner,
+		).Scan(&row.ID, &row.Text, &row.CreatedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return httpError{http.StatusNotFound, "Note not found"}
+		}
+		if err != nil {
+			return err
+		}
+		if err := audit(r.Context(), pool, owner, "restore", id, map[string]string{}); err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, present(row, version))
+		return nil
+	}
+}
+```
+
+```go
+// app.go: in notesRouter, next to the pin route
+router.Handle("POST "+prefix+"/{id}/restore", restoreNote(version))
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: replace delete_note
+async fn delete_note(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    let id = parse_id(&id)?;
+    let deleted: Option<i32> = sqlx::query_scalar(
+        "update notes set deleted_at = now() where id = $1 and user_id = $2 and deleted_at is null returning id",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    if deleted.is_none() {
+        return Err(AppError::new(StatusCode::NOT_FOUND, "Note not found"));
+    }
+    audit(&state.pool, user_id, "delete", id, json!({})).await?;
+    let _: () = state.cache.clone().del(note_key(user_id, id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn restore_note(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    Extension(Version(version)): Extension<Version>,
+    Path(id): Path<String>,
+) -> Result<Json<Presented>, AppError> {
+    let id = parse_id(&id)?;
+    let row: Option<NoteRow> = sqlx::query_as(
+        "update notes set deleted_at = null
+         where id = $1 and user_id = $2 and deleted_at > now() - interval '30 days'
+         returning id, body as text, created_at",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let row = row.ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "Note not found"))?;
+    audit(&state.pool, user_id, "restore", id, json!({})).await?;
+    Ok(Json(present(row, version)))
+}
+```
+
+```rust
+// src/app.rs: in notes_router, next to the publish route
+.route(&format!("{one}/restore"), post(restore_note))
+```
+
+</Code>
+
+### 5. Log create and update
+
+<Code node>
+
+```ts
+// app.ts: in the POST route, inside inTransaction, right after the insert
+await audit(client, userId, "create", result.rows[0].id, { text });
+```
+
+```ts
+// app.ts: in the PATCH route, right before redis.del
+await audit(pool, res.locals.userId, "update", id, { text });
+```
+
+</Code>
+
+<Code python>
+
+```python
+                # main.py: in create_note, inside the with block, right after the insert
+                audit(conn, user_id, "create", row["id"], {"text": body.text})
+```
+
+```python
+        # main.py: in update_note, right before redis_client.delete
+        with connect() as conn:
+            audit(conn, user_id, "update", note_id, {"text": body.text})
+```
+
+</Code>
+
+<Code go>
+
+```go
+// app.go: in createNote, inside BeginFunc, right after the insert's error check
+if err := audit(r.Context(), tx, owner, "create", row.ID, map[string]string{"text": text}); err != nil {
+	return err
+}
+```
+
+```go
+// app.go: in updateNote, right before cache.Del
+if err := audit(r.Context(), pool, userID(r), "update", id, map[string]string{"text": text}); err != nil {
+	return err
+}
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: in create_note, right after the insert's fetch_one(&mut *tx)
+audit(&mut *tx, user_id, "create", row.id, json!({ "text": row.text })).await?;
+```
+
+```rust
+// src/app.rs: in update_note, right after read_note_text
+let details = json!({ "text": text });
+```
+
+```rust
+// src/app.rs: in update_note, right after the update's fetch_optional
+if note.is_some() {
+    audit(&state.pool, user_id, "update", id, details).await?;
+}
+```
+
+</Code>
+
+The create row is written in the note's own transaction (T29), so one is never saved without the other.
+
+### 6. Let admins read the log
+
+<Code node>
+
+```ts
+// app.ts: next to /admin/users
+const auditQuerySchema = z.object({ limit: z.coerce.number().int().min(1).max(100).default(20) });
+
+app.get("/admin/audit", requireLogin, requireRole("admin"), async (req, res) => {
+  const { limit } = auditQuerySchema.parse(req.query);
+  const result = await pool.query(
+    "select id, user_id, action, entity, entity_id, at, details from audit_log order by id desc limit $1",
+    [limit],
+  );
+  const items = result.rows.map((row) => ({
+    id: row.id,
+    userId: row.user_id,
+    action: row.action,
+    entity: row.entity,
+    entityId: row.entity_id,
+    at: row.at.toISOString(),
+    details: row.details,
+  }));
+  res.json({ items });
+});
+```
+
+</Code>
+
+<Code python>
+
+```python
+# main.py: next to /admin/users
+@app.get("/admin/audit")
+def admin_audit(
+    admin_id: Annotated[int, Depends(require_role("admin"))],
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+):
+    with connect() as conn:
+        rows = conn.execute(
+            "select id, user_id, action, entity, entity_id, at, details from audit_log order by id desc limit %s",
+            (limit,),
+        ).fetchall()
+    items = [
+        {
+            "id": row["id"],
+            "userId": row["user_id"],
+            "action": row["action"],
+            "entity": row["entity"],
+            "entityId": row["entity_id"],
+            "at": to_iso(row["at"]),
+            "details": row["details"],
+        }
+        for row in rows
+    ]
+    return {"items": items}
+```
+
+</Code>
+
+<Code go>
+
+```go
+// app.go: next to adminUsers
+type auditEntry struct {
+	ID       int             `json:"id"`
+	UserID   *int            `json:"userId"`
+	Action   string          `json:"action"`
+	Entity   string          `json:"entity"`
+	EntityID int             `json:"entityId"`
+	At       string          `json:"at"`
+	Details  json.RawMessage `json:"details"`
+}
+
+func adminAudit(w http.ResponseWriter, r *http.Request) error {
+	limit := 20
+	if text := r.URL.Query().Get("limit"); text != "" {
+		n, err := strconv.Atoi(text)
+		if err != nil || n < 1 || n > 100 {
+			return httpError{http.StatusBadRequest, "limit must be a whole number from 1 to 100"}
+		}
+		limit = n
+	}
+	rows, err := pool.Query(r.Context(),
+		"select id, user_id, action, entity, entity_id, at, details from audit_log order by id desc limit $1", limit,
+	)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	items := []auditEntry{}
+	for rows.Next() {
+		var entry auditEntry
+		var at time.Time
+		err := rows.Scan(&entry.ID, &entry.UserID, &entry.Action, &entry.Entity, &entry.EntityID, &at, &entry.Details)
+		if err != nil {
+			return err
+		}
+		entry.At = at.UTC().Format("2006-01-02T15:04:05.000Z")
+		items = append(items, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	return nil
+}
+```
+
+```go
+// app.go: in newApp, next to /admin/users
+mux.Handle("GET /admin/audit", requireLogin(requireRole("admin")(route(adminAudit))))
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: next to admin_users
+#[derive(sqlx::FromRow)]
+struct AuditRow {
+    id: i32,
+    user_id: Option<i32>,
+    action: String,
+    entity: String,
+    entity_id: i32,
+    at: DateTime<Utc>,
+    details: Value,
+}
+
+async fn admin_audit(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, AppError> {
+    let limit = match query.get("limit") {
+        None => 20,
+        Some(text) => match text.parse::<i64>() {
+            Ok(n) if (1..=100).contains(&n) => n,
+            _ => return Err(bad_request("limit must be a whole number from 1 to 100")),
+        },
+    };
+    let rows: Vec<AuditRow> = sqlx::query_as(
+        "select id, user_id, action, entity, entity_id, at, details from audit_log order by id desc limit $1",
+    )
+    .bind(limit)
+    .fetch_all(&state.pool)
+    .await?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "userId": row.user_id,
+                "action": row.action,
+                "entity": row.entity,
+                "entityId": row.entity_id,
+                "at": row.at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+                "details": row.details,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+```
+
+```rust
+// src/app.rs: in new_app, next to admin_list
+let audit_list = get(admin_audit)
+    .route_layer(middleware::from_fn_with_state((state.clone(), "admin"), require_role))
+    .route_layer(middleware::from_fn_with_state(state.clone(), require_login));
+```
+
+```rust
+// src/app.rs: in the Router::new() chain, next to /admin/users
+.route("/admin/audit", audit_list)
+```
+
+</Code>
+
+## Check it works
+
+Create a note, then delete it (on Windows, use `curl.exe` and `body.json`):
+
+```bash
+curl -X DELETE http://localhost:3000/v2/notes/PASTE_ID_HERE -H "Authorization: Bearer PASTE_TOKEN_HERE"
+curl http://localhost:3000/v2/notes/PASTE_ID_HERE -H "Authorization: Bearer PASTE_TOKEN_HERE"
+curl "http://localhost:3000/v2/notes?q=rice" -H "Authorization: Bearer PASTE_TOKEN_HERE"
+```
+
+The delete answers `204`, the read `404` `{"error":"Note not found"}`, and search `{"items":[],"next":null}`. Restore it:
+
+```bash
+curl -X POST http://localhost:3000/v2/notes/PASTE_ID_HERE/restore -H "Authorization: Bearer PASTE_TOKEN_HERE"
+```
+
+```json
+{"id":12,"text":"buy rice","createdAt":"2026-12-30T10:00:00.000Z"}
+```
+
+Make yourself an admin as in T15 (`update users set role = 'admin' where email = 'demo@example.com';`), then read the log:
+
+```bash
+curl "http://localhost:3000/admin/audit?limit=3" -H "Authorization: Bearer PASTE_TOKEN_HERE"
+```
+
+```json
+{"items":[
+  {"id":3,"userId":1,"action":"restore","entity":"note","entityId":12,"at":"2026-12-30T10:02:00.000Z","details":{}},
+  {"id":2,"userId":1,"action":"delete","entity":"note","entityId":12,"at":"2026-12-30T10:01:00.000Z","details":{}},
+  {"id":1,"userId":1,"action":"create","entity":"note","entityId":12,"at":"2026-12-30T10:00:00.000Z","details":{"text":"buy rice"}}
+]}
+```
+
+A member who isn't an admin gets `403` `{"error":"You are not allowed to do this"}`.
+
+## Going further
+
+- **Erasure.** A soft-deleted note is still stored. T43 deletes notes for good once they've been deleted for 30 days. The audit details hold note text too, so erasing a user means clearing those as well.
+- **Locking the log.** Give the API's database role only `INSERT` and `SELECT` on `audit_log`, so even a bug can't rewrite history.
+
+## Try it
+
+1. Backdate a deleted note with `update notes set deleted_at = now() - interval '31 days' where id = ...;` and try to restore it. What does the API answer?
+2. Add an `?action=delete` filter to `/admin/audit`.
+3. Delete a note, then create one with the same text. How many results does search return? Which one is it?
