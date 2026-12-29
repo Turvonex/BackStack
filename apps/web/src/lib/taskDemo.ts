@@ -34,6 +34,16 @@ const shorten = (s: string) => (s.length > MAX ? `${s.slice(0, MAX - 1)}…` : s
 /** Placeholders like {{id}} become :id, and {{rand}} becomes a short fixed word. */
 const fill = (s: string) => s.replace(/\{\{rand\}\}/g, "x7k").replace(/\{\{(\w+)\}\}/g, ":$1");
 
+/** JSON on one line with a space after each comma and colon, so a card can wrap between values. */
+export const spaced = (v: unknown): string => {
+  if (Array.isArray(v)) return `[${v.map((x) => (x === undefined ? "null" : spaced(x))).join(", ")}]`;
+  if (v !== null && typeof v === "object") {
+    const parts = Object.entries(v).filter(([, x]) => x !== undefined).map(([k, x]) => `${JSON.stringify(k)}: ${spaced(x)}`);
+    return `{${parts.join(", ")}}`;
+  }
+  return JSON.stringify(v);
+};
+
 /** One request and its expected reply from a challenge, for the "Every lesson, runnable" cards. */
 export function taskDemo(challenge: Challenge): TaskDemo {
   const http = challenge.steps.filter((s): s is HttpStep => s.kind === "http");
@@ -41,7 +51,7 @@ export function taskDemo(challenge: Challenge): TaskDemo {
   const { request, expect } = step;
 
   let line = `${request.method} ${fill(request.path)}`;
-  const body = request.rawBody ?? (request.body === undefined ? undefined : JSON.stringify(request.body));
+  const body = request.rawBody ?? (request.body === undefined ? undefined : spaced(request.body));
   if (body !== undefined) line += ` ${fill(body)}`;
   line = shorten(line);
 
@@ -52,7 +62,7 @@ export function taskDemo(challenge: Challenge): TaskDemo {
   const checks = (expect.body ?? []).flatMap((c) => {
     const key = c.path === "" ? "(body)" : `"${c.path}"`;
     if ("pluck" in c) return [];
-    if ("equals" in c) return [`${key}: ${JSON.stringify(c.equals)}`];
+    if ("equals" in c) return [`${key}: ${spaced(c.equals)}`];
     if ("type" in c) return [`${key}: <${c.type}>`];
     return [`${key}: ${c.length} items`];
   });

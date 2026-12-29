@@ -1,14 +1,13 @@
 "use client";
-// "Read it, try it, prove it": a framed window with three tabs. Learn and Solve tick off
-// their steps on the left, then show the result on the right. Review is marked Soon,
-// because sharing work for review isn't built yet.
+// "Read it, try it, prove it": a framed window with two tabs. Learn and Solve tick off
+// their steps on the left, then show the result on the right.
 import { useEffect, useRef, useState } from "react";
 import { motion, useReducedMotion } from "motion/react";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import { WindowBar } from "./SlidingTerminal";
 
-type Tab = "learn" | "solve" | "review";
+type Tab = "learn" | "solve";
 
 /** `solve` is a real challenge: its slug and the names of its checks. */
 export function ScenarioWindow({ solve }: { solve: { slug: string; checks: string[] } }) {
@@ -21,7 +20,6 @@ export function ScenarioWindow({ solve }: { solve: { slug: string; checks: strin
   const scenes = {
     learn: { title: "~/learn/status-codes", steps: ["Read “Status codes and headers”", "Try it: pick the right code", "Mark the lesson done"] },
     solve: { title: `~/lab/${solve.slug}`, steps: ["Write the POST /todos route", "Run backstack-lab check", "Save the pass to your account"] },
-    review: { title: "~/review", steps: ["Post your passing solution", "Others comment on lines", "Fix and post again"] },
   } as const;
   const scene = scenes[tab];
 
@@ -36,9 +34,9 @@ export function ScenarioWindow({ solve }: { solve: { slug: string; checks: strin
     return () => io.disconnect();
   }, []);
 
-  // Tick the steps one by one whenever the tab changes (Review stays unticked).
+  // Tick the steps one by one whenever the tab changes.
   useEffect(() => {
-    if (!started || tab === "review") return;
+    if (!started) return;
     if (reduce) { setTicked(3); return; }
     setTicked(0);
     let n = 0;
@@ -50,7 +48,7 @@ export function ScenarioWindow({ solve }: { solve: { slug: string; checks: strin
     return () => clearInterval(id);
   }, [tab, started, reduce]);
 
-  const done = tab !== "review" && ticked >= 3;
+  const done = ticked >= 3;
 
   return (
     <section id="intro" aria-labelledby="scen-h" className="mx-auto max-w-6xl px-5 pt-28 md:pt-32">
@@ -63,14 +61,13 @@ export function ScenarioWindow({ solve }: { solve: { slug: string; checks: strin
       <div ref={box} className="mt-10">
         <Tabs value={tab} onValueChange={(v) => { setTab(v as Tab); setTicked(0); }}>
           <TabsList variant="line" aria-label="Scenario" className="h-auto gap-1 p-0">
-            {(["learn", "solve", "review"] as const).map((t) => (
+            {(["learn", "solve"] as const).map((t) => (
               <TabsTrigger
                 key={t}
                 value={t}
                 className="h-auto flex-none rounded-full border border-transparent px-3.5 py-1.5 text-sm capitalize text-muted after:hidden data-[state=active]:border-border data-[state=active]:bg-surface data-[state=active]:text-fg dark:data-[state=active]:border-border dark:data-[state=active]:bg-surface"
               >
                 {t}
-                {t === "review" ? <span className="rounded-full border border-border px-1.5 text-[11px] normal-case text-subtle">Soon</span> : null}
               </TabsTrigger>
             ))}
           </TabsList>
@@ -80,7 +77,7 @@ export function ScenarioWindow({ solve }: { solve: { slug: string; checks: strin
           <div className="grid min-h-[320px] md:grid-cols-[300px_1fr]">
             <ol className="grid content-start gap-3.5 border-b border-border p-5 md:border-b-0 md:border-r">
               {scene.steps.map((s, i) => {
-                const on = i < ticked && tab !== "review";
+                const on = i < ticked;
                 return (
                   <li key={s} className={cn("flex gap-2.5 text-sm transition-colors duration-300", on ? "text-fg" : "text-subtle")}>
                     <span className={cn("grid size-[18px] shrink-0 place-items-center rounded-full border transition-colors duration-300", on ? "border-accent bg-accent" : "border-border")}>
@@ -93,11 +90,7 @@ export function ScenarioWindow({ solve }: { solve: { slug: string; checks: strin
               })}
             </ol>
             <div className="p-5" aria-live="polite">
-              {tab === "review" ? (
-                <p className="m-0 max-w-[44ch] text-[15px] leading-relaxed text-muted">
-                  Review isn&apos;t built yet. The steps on the left are the plan, not something you can do today.
-                </p>
-              ) : done ? (
+              {done ? (
                 <motion.div
                   key={tab}
                   initial={reduce ? false : { opacity: 0, filter: "blur(6px)", y: 4 }}

@@ -21,7 +21,7 @@ describe("taskDemo", () => {
   it("shows the request, the accepted status codes and the body checks", () => {
     const demo = taskDemo(challenges.find((c) => c.slug === "03-validate-input")!);
     expect(demo).toEqual({
-      request: 'POST /todos {"title":""}',
+      request: 'POST /todos {"title": ""}',
       status: "400 or 422",
       tone: "warn",
       body: ['"error": <string>'],
@@ -34,11 +34,21 @@ describe("taskDemo", () => {
   });
 
   it("shortens long bodies and fills in placeholders", () => {
-    const demo = taskDemo(ch([{ kind: "http", name: "n", request: { method: "POST", path: "/x/{{id}}", body: { email: "asha-{{rand}}@example.com", password: "correct-horse-1" } }, expect: { status: 201 } }]));
+    const demo = taskDemo(ch([{ kind: "http", name: "n", request: { method: "POST", path: "/x/{{id}}", body: { email: "demo-{{rand}}@example.com", password: "correct-horse-1" } }, expect: { status: 201 } }]));
     expect(demo.request.startsWith("POST /x/:id {")).toBe(true);
     expect(demo.request).not.toContain("{{");
     expect(demo.request.length).toBeLessThanOrEqual(60);
     expect(demo.request.endsWith("…")).toBe(true);
+  });
+
+  it("puts a space after JSON commas and colons, so long requests wrap between values", () => {
+    const demo = taskDemo(challenges.find((c) => c.slug === "02-echo-json")!);
+    expect(demo.request.startsWith('POST /echo {"name": "demo", "tags": ["a", "b"]')).toBe(true);
+  });
+
+  it("keeps commas and colons inside strings as they are", () => {
+    const demo = taskDemo(ch([{ kind: "http", name: "n", request: { method: "POST", path: "/x", body: { t: "a,b:c" } }, expect: { status: 200 } }]));
+    expect(demo.request).toBe('POST /x {"t": "a,b:c"}');
   });
 
   it("shortens long expected bodies too", () => {

@@ -1,6 +1,6 @@
 "use client";
 // "The whole course, live": small windows ride a slow, tilted ring around the BackStack
-// logo. Cards at the back shrink, dim and blur; the front ones are sharp and usable.
+// logo. Cards at the back shrink and dim a little but stay readable; the front ones are sharp and usable.
 // It keeps turning under the pointer; tabbing into it with the keyboard stops it. With reduced motion it stands still.
 // The numbers come from courseStats() (lib/courseStats.ts), counted when the site builds.
 import { useEffect, useRef, useState } from "react";
@@ -8,7 +8,6 @@ import { useReducedMotion } from "motion/react";
 import { PICKABLE_TRACKS } from "@backstack/shared";
 import type { CourseStats } from "@/lib/courseStats";
 import { t } from "@/lib/i18n";
-import { LogoMark } from "./HomeNav";
 import { NumberCard, ProgressCard, StatusCard, StepsCard, ThemeCard, ToastCard } from "./OrbitCards";
 
 const SPEED = 0.0002; // radians per millisecond: one turn takes about 31 seconds
@@ -63,8 +62,8 @@ export function RollingWindows({ stats }: { stats: CourseStats }) {
         const scale = (small ? 0.62 : 0.78) + depth * 0.3;
         slot.style.transform = `translate(-50%, -50%) translate(${Math.cos(a) * rx}px, ${Math.sin(a) * ry}px) rotateY(${-Math.cos(a) * 28}deg) rotateX(${8 - depth * 8}deg) scale(${scale})`;
         slot.style.zIndex = String(Math.round(depth * 100) - (Math.sin(a) < 0 ? 60 : 0) + 1);
-        slot.style.opacity = String(0.35 + depth * 0.65);
-        slot.style.filter = reduce ? "none" : `blur(${((1 - depth) * 3.2).toFixed(2)}px)`;
+        slot.style.opacity = String(0.6 + depth * 0.4);
+        slot.style.filter = reduce ? "none" : `blur(${((1 - depth) * 1).toFixed(2)}px)`;
         // Back cards can't be clicked or tabbed to.
         const back = depth < 0.55;
         if (slot.inert !== back) slot.inert = back;
@@ -105,7 +104,7 @@ export function RollingWindows({ stats }: { stats: CourseStats }) {
       >
         <div aria-hidden="true" className="pointer-events-none absolute inset-x-[20%] inset-y-[10%] bg-[radial-gradient(closest-side,color-mix(in_srgb,var(--fg)_7%,transparent),transparent)]" />
         <div aria-hidden="true" className="absolute left-1/2 top-1/2 z-50 grid size-[120px] -translate-x-1/2 -translate-y-1/2 place-items-center rounded-[32px] bg-fg shadow-[0_40px_90px_-30px_rgb(0_0_0/0.7)] md:size-[168px] md:rounded-[44px]">
-          <LogoMark className="w-[50px] gap-[6px] md:w-[70px] md:gap-[9px] [&>i]:h-3 [&>i]:rounded-[3px] md:[&>i]:h-4 md:[&>i]:rounded-[4px] [&>i:not(:last-child)]:bg-bg" />
+          <span className="text-[64px] font-extrabold leading-none text-bg md:text-[88px]">B</span>
         </div>
         {cards.map((card, i) => (
           <div key={i} data-orbit className="absolute left-1/2 top-1/2 will-change-transform">

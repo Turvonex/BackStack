@@ -43,14 +43,14 @@ create table password_resets (
       request: {
         method: "POST",
         path: "/signup",
-        body: { email: "asha-{{rand}}@example.com", password: "correct-horse-1", name: "Asha" },
+        body: { email: "demo-{{rand}}@example.com", password: "correct-horse-1", name: "Demo" },
       },
       expect: { status: 201 },
     },
     {
       kind: "http",
       name: "POST /login answers 200 with a token",
-      request: { method: "POST", path: "/login", body: { email: "asha-{{rand}}@example.com", password: "correct-horse-1" } },
+      request: { method: "POST", path: "/login", body: { email: "demo-{{rand}}@example.com", password: "correct-horse-1" } },
       expect: { status: 200, body: [{ path: "token", type: "string" }] },
       save: { token: "token" },
     },
@@ -153,7 +153,7 @@ create table password_resets (
       kind: "sql",
       name: "The checker makes the user an admin",
       sql: "update users set role = 'admin' where email = $1",
-      params: ["asha-{{rand}}@example.com"],
+      params: ["demo-{{rand}}@example.com"],
     },
     {
       kind: "http",

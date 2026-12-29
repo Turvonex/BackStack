@@ -1,5 +1,5 @@
 "use client";
-// The home page's links on narrow screens, where the inline Learn / Lab / Review list is hidden.
+// The home page's links on narrow screens, where the inline Learn / Lab list is hidden.
 // A bottom drawer (Animate UI's Radix drawer): swipe it down, tap outside or press Escape to close.
 import Link from "next/link";
 import { useState } from "react";
@@ -42,9 +42,6 @@ export function HomeMenu() {
                 Lab
                 <Icon name="arrow" className="size-4 text-subtle" />
               </Link>
-            </li>
-            <li className="flex items-center gap-1.5 px-3 py-3 text-[15px] text-muted">
-              Review <span className="rounded-full border border-border px-1.5 text-[11px] text-subtle">Soon</span>
             </li>
           </ul>
         </Drawer.Content>

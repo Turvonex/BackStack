@@ -34,9 +34,13 @@ export function TaskCards({ tasks }: { tasks: TaskCardData[] }) {
         <li>
           <Link
             href="/lab"
-            className="ring-focus flex h-full min-h-[180px] items-start rounded-xl border border-dashed border-border p-4 text-sm text-muted hover:text-fg"
+            className="ring-focus flex h-full min-h-[180px] flex-col justify-between gap-3 rounded-xl border border-dashed border-border p-4 transition-colors duration-300 hover:border-accent/60"
           >
-            See all challenges in the Lab
+            <div>
+              <h3 className="text-[15px] font-medium tracking-[-0.01em] text-fg">All challenges</h3>
+              <p className="mt-0.5 text-[13px] text-muted">Each check, its hints and your passes, in the Lab</p>
+            </div>
+            <span className="text-sm font-medium text-accent-text">Open the Lab</span>
           </Link>
         </li>
       </ul>
@@ -109,7 +113,7 @@ function TaskCard({ task, delay }: { task: TaskCardData; delay: number }) {
         <p className="mt-0.5 text-[13px] text-muted">After &ldquo;{task.lessonTitle}&rdquo;</p>
       </div>
       <div aria-hidden="true" className="min-h-[96px] rounded-lg border border-border bg-bg px-3 py-2.5 font-mono text-xs leading-[1.65]">
-        <div className="break-all text-fg"><span className="text-subtle">→ </span>{typed}</div>
+        <div className="break-words text-fg"><span className="text-subtle">→ </span>{typed}</div>
         {answered ? (
           <motion.div
             initial={reduce ? false : { opacity: 0, filter: "blur(4px)" }}
@@ -117,7 +121,7 @@ function TaskCard({ task, delay }: { task: TaskCardData; delay: number }) {
             transition={{ duration: 0.3 }}
           >
             <div className={TONE[demo.tone]}>← {demo.status}</div>
-            {demo.body.map((line) => <div key={line} className="break-all text-subtle">{line}</div>)}
+            {demo.body.map((line) => <div key={line} className="break-words text-subtle">{line}</div>)}
           </motion.div>
         ) : null}
       </div>
