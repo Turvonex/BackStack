@@ -14,7 +14,7 @@ import { FinalCta } from "./FinalCta";
 import { Hero } from "./Hero";
 import { HomeFooter } from "./HomeFooter";
 import { HomeNav } from "./HomeNav";
-import { ReviewLane } from "./ReviewLane";
+import { ScenarioWindow } from "./ScenarioWindow";
 import { RollingWindows } from "./RollingWindows";
 import { TaskCards } from "./TaskCards";
 
@@ -24,14 +24,17 @@ const start = { key: "home.start", href: "/learn" };
 
 describe("HomeNav", () => {
   const nav = (session: Session) => renderToStaticMarkup(<HomeNav lang="en" theme="dark" session={session} />);
-  it("links Learn and Lab; Review is marked Soon and is not a link", () => {
+  it("links Learn and Lab, and advertises nothing that isn't built", () => {
     const html = nav({ status: "signedOut" });
     expect(html).toContain('href="/learn"');
     expect(html).toContain('href="/lab"');
-    expect(html).toContain("Soon");
-    expect(html).not.toMatch(/href="[^"]*review/i);
+    expect(html).not.toMatch(/Review|Soon/);
   });
-  it("on narrow screens a menu button opens Learn, Lab and Review; the inline links hide", () => {
+  it("uses the same B logo as every other page", () => {
+    const html = nav({ status: "signedOut" });
+    expect(html).toMatch(/<span aria-hidden="true" class="[^"]*bg-fg[^"]*">B<\/span>/);
+  });
+  it("on narrow screens a menu button opens the links; the inline links hide", () => {
     const html = nav({ status: "signedOut" });
     expect(html).toMatch(/<button[^>]*aria-label="Menu"[^>]*>/);
     expect(html).toMatch(/<button[^>]*aria-expanded="false"[^>]*>/);
@@ -90,14 +93,22 @@ describe("TaskCards", () => {
     for (const c of challenges) expect(html).toContain(`href="/lab/${c.slug}"`);
     expect(html.match(/Example check:/g)).toHaveLength(challenges.length);
   });
+  it("wraps code between values, never inside a word", () => {
+    const tasks = challenges.map((c) => ({ slug: c.slug, title: c.title, lessonTitle: c.lesson.title, demo: taskDemo(c) }));
+    expect(renderToStaticMarkup(<TaskCards tasks={tasks} />)).not.toContain("break-all");
+  });
+  it("ends with a link card to the whole Lab that has a title and a line like the others", () => {
+    const html = renderToStaticMarkup(<TaskCards tasks={[]} />);
+    expect(html).toMatch(/<a[^>]*href="\/lab"[^>]*>[\s\S]*All challenges[\s\S]*<\/a>/);
+  });
 });
 
-describe("ReviewLane", () => {
-  it("says plainly that review is not built and the code is an example", () => {
-    const html = renderToStaticMarkup(<ReviewLane />);
-    expect(html).toContain("Coming soon");
-    expect(html).toContain("Not built yet.");
-    expect(html).toContain("an example, not real submissions");
+describe("ScenarioWindow", () => {
+  it("offers Learn and Solve only; review isn't built, so it isn't shown", () => {
+    const html = renderToStaticMarkup(<ScenarioWindow solve={{ slug: "03-validate-input", checks: ["a"] }} />);
+    expect(html).toContain("learn");
+    expect(html).toContain("solve");
+    expect(html).not.toMatch(/review|Soon/i);
   });
 });
 

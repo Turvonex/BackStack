@@ -13,7 +13,6 @@ import { FinalCta } from "@/components/landing/FinalCta";
 import { Hero } from "@/components/landing/Hero";
 import { HomeFooter } from "@/components/landing/HomeFooter";
 import { HomeNav } from "@/components/landing/HomeNav";
-import { ReviewLane } from "@/components/landing/ReviewLane";
 import { RollingWindows } from "@/components/landing/RollingWindows";
 import { ScenarioWindow } from "@/components/landing/ScenarioWindow";
 import { TaskCards } from "@/components/landing/TaskCards";
@@ -42,7 +41,6 @@ export default async function Home() {
         <RollingWindows stats={stats} />
         <TaskCards tasks={tasks} />
         <ScenarioWindow solve={solve} />
-        <ReviewLane />
         <FinalCta action={action} actionLabel={actionLabel} />
       </main>
       <HomeFooter community={communityUrl()} />

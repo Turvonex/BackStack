@@ -4,24 +4,14 @@ import Link from "next/link";
 import type { Session } from "@/lib/access";
 import type { Lang, Theme } from "@/lib/i18n";
 import { ThemeButton } from "@/components/shell/ThemeButton";
+import { LogoMark } from "@/components/sidebar/parts";
 import { HomeMenu } from "./HomeMenu";
 
 export function Wordmark({ compact = false }: { compact?: boolean }) {
   return (
     <span className="flex items-center gap-2.5 font-semibold tracking-[-0.02em] text-fg">
-      <LogoMark className="w-4 gap-0.5 [&>i]:h-1 [&>i]:rounded-[1px]" />
+      <LogoMark />
       <span className={compact ? "max-[319px]:sr-only" : undefined}>BackStack</span>
-    </span>
-  );
-}
-
-/** Three stacked bars, the last one in the brand colour. Size it with className. */
-export function LogoMark({ className = "" }: { className?: string }) {
-  return (
-    <span aria-hidden="true" className={`grid ${className}`}>
-      <i className="block w-full bg-fg" />
-      <i className="block w-3/4 bg-fg opacity-70" />
-      <i className="block w-1/2 bg-accent" />
     </span>
   );
 }
@@ -39,9 +29,6 @@ export function HomeNav({ lang, theme, session, menubar = null }: { lang: Lang; 
         <ul className={`hidden items-center gap-5 text-sm text-muted sm:flex ${menubar ? "md:hidden" : ""}`}>
           <li><Link href="/learn" className="ring-focus rounded hover:text-fg">Learn</Link></li>
           <li><Link href="/lab" className="ring-focus rounded hover:text-fg">Lab</Link></li>
-          <li className="flex items-center gap-1.5">
-            Review <span className="rounded-full border border-border px-1.5 text-[11px] text-subtle">Soon</span>
-          </li>
         </ul>
         <div className="ml-auto flex items-center gap-2 min-[360px]:gap-2.5">
           <ThemeButton lang={lang} theme={theme} />
