@@ -174,15 +174,16 @@ describe("chooseTrack", () => {
 
 describe("TrackSections beyond section 6", () => {
   const q = { q: "Q?", options: ["a", "b"], answer: 0, why: "w" };
-  const lesson = (slug: string, order: number, section: 7 | 8) => ({
+  const lesson = (slug: string, order: number, section: 7 | 8 | 9) => ({
     slug, order, section, title: { en: slug }, summary: "s", estimatedMinutes: 10, quiz: [q, q],
   });
   it("shows the Intermediate and Advanced headings", () => {
     const html = renderToStaticMarkup(
-      <TrackSections lang="en" lessons={[lesson("18-a", 1, 7), lesson("29-b", 2, 8)]} progress={null} />,
+      <TrackSections lang="en" lessons={[lesson("18-a", 1, 7), lesson("29-b", 2, 8), lesson("40-c", 3, 9)]} progress={null} />,
     );
     expect(html).toContain("Section 7 · Intermediate");
     expect(html).toContain("Section 8 · Advanced");
+    expect(html).toContain("Section 9 · Production patterns");
   });
   it("the chooser lead does not hard-code a lesson count", () => {
     expect(enMessages["track.chooseLead"]).not.toMatch(/\d+ lessons/);

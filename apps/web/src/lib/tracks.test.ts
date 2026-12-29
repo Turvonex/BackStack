@@ -45,7 +45,7 @@ describe("listTrackLessons", () => {
     expect((await listTrackLessons(root)).map((l) => l.slug)).toEqual(["z-dir", "a-dir"]);
   });
   it("fails with the file path when frontmatter is invalid", async () => {
-    await lesson("broken", { ...meta("broken", 1), section: 9 });
+    await lesson("broken", { ...meta("broken", 1), section: 10 });
     await expect(listTrackLessons(root)).rejects.toThrow(/broken.en\.mdx/);
   });
   it("fails when the slug does not match its directory", async () => {

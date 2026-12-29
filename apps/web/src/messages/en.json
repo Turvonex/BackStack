@@ -31,6 +31,7 @@
   "track.section6": "Going further",
   "track.section7": "Intermediate",
   "track.section8": "Advanced",
+  "track.section9": "Production patterns",
   "track.sectionLabel": "Section {n} · {name}",
   "track.progress": "{done} of {total} completed",
   "track.position": "Section {s} · Lesson {n} of {total}",
