@@ -1,0 +1,836 @@
+---
+slug: "40-sessions-vs-tokens"
+order: 40
+section: 9
+title:
+  en: "Sessions vs tokens"
+summary: "Add POST /v2/token: a 15-minute signed access token (JWT) plus a 30-day refresh token that rotates on every use, where a reused refresh token signs that login out everywhere."
+estimatedMinutes: 25
+quiz:
+  - q: "Why does the access token last only 15 minutes?"
+    options: ["JWTs can't hold more than 15 minutes","The server checks it without the database, so it can't be cancelled early; a short life limits what a stolen one can do","Browsers delete it after 15 minutes"]
+    answer: 1
+    why: "No lookup is what makes a JWT cheap, and also what makes it impossible to revoke. A session (T11) is the opposite: one query per request, but deleting the row ends it at once."
+  - q: "A refresh token that was already used is sent again. What does the server do?"
+    options: ["Issues a new pair, since the token is still valid","Answers 401 and deletes every refresh token of that sign-in (the family)","Answers 429"]
+    answer: 1
+    why: "Two copies of one token means someone kept a copy. The server can't tell which caller is the real user, so it ends the whole family and both must sign in again."
+  - q: "What does the refresh_tokens table store?"
+    options: ["The refresh token itself","The SHA-256 hash of the refresh token","The access token"]
+    answer: 1
+    why: "Like sessions in T11: if the table leaks, a hash can't be sent back to the API."
+---
+
+**Goal:** add `POST /v2/token`, which returns a 15-minute **access token** (a signed JWT) and a 30-day **refresh token**. Every refresh swaps the refresh token for a new one, and a refresh token used twice signs that login out everywhere. Your T11 session tokens keep working.
+
+A session costs one database lookup per request, but deleting its row ends it at once. A JWT is checked with the secret alone, with no lookup, so it stays valid until it expires. That's why it lives 15 minutes and comes with a refresh token, which *is* stored and can be revoked.
+
+## Steps
+
+### 1. Add the library and the secret
+
+<Code node>
+
+```bash
+npm install jose@6.3.1
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+```
+
+```ts
+// config.ts: add to the config object
+jwtSecret: required("JWT_SECRET"),
+```
+
+</Code>
+
+<Code python>
+
+```bash
+pip install PyJWT==2.15.1
+python -c "import secrets; print(secrets.token_hex(32))"
+```
+
+Add `PyJWT` to `requirements.txt`. Then:
+
+```python
+# config.py
+JWT_SECRET = required("JWT_SECRET")
+```
+
+In `main.py`, add `JWT_SECRET` to the config import.
+
+</Code>
+
+<Code go>
+
+```bash
+go get github.com/golang-jwt/jwt/v5@v5.4.0
+openssl rand -hex 32
+```
+
+No `openssl`? Any 64 random hex characters will do.
+
+```go
+// config.go: add a field to the settings struct
+jwtSecret string
+```
+
+```go
+// config.go: in loadConfig, add to the settings{...} it returns
+jwtSecret: required("JWT_SECRET"),
+```
+
+Run `gofmt -w .` to line up the struct fields.
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo add jsonwebtoken@12.0.0 --no-default-features --features rust_crypto
+openssl rand -hex 32
+```
+
+No `openssl`? Any 64 random hex characters will do.
+
+```rust
+// src/config.rs: add a field to Settings
+pub jwt_secret: String,
+```
+
+```rust
+// src/config.rs: in load_config, add to the Settings { ... } it returns
+jwt_secret: required("JWT_SECRET"),
+```
+
+</Code>
+
+Put `JWT_SECRET=...` in `.env` and in `.env.test`, add it to your T27 workflow's environment and to your host's settings. The API now refuses to start without it.
+
+### 2. Create the refresh_tokens table
+
+Create `migrations/016_refresh_tokens.sql`:
+
+```sql
+create table refresh_tokens (
+  id serial primary key,
+  user_id integer not null references users(id) on delete cascade,
+  family_id uuid not null,
+  token_hash text not null unique,
+  used_at timestamptz,
+  expires_at timestamptz not null,
+  created_at timestamptz not null default now()
+);
+create index refresh_tokens_family_idx on refresh_tokens (family_id);
+```
+
+Every token from one sign-in shares a `family_id`. Run it against both databases, as in T19:
+
+<Only node>
+
+```bash
+npx tsx --env-file=.env migrate.ts
+npx tsx --env-file=.env.test migrate.ts
+```
+
+</Only>
+
+<Only python>
+
+```bash
+python migrate.py
+python migrate.py --env .env.test
+```
+
+</Only>
+
+<Only go>
+
+```bash
+go run ./migrate
+go run ./migrate --env .env.test
+```
+
+</Only>
+
+<Only rust>
+
+```bash
+cargo run --bin migrate
+cargo run --bin migrate -- --env .env.test
+```
+
+</Only>
+
+### 3. Issue a token pair
+
+The access token holds the user id (`sub`) and an expiry (`exp`), signed with HS256. The refresh token is random, and only its hash is saved, as with sessions.
+
+<Code node>
+
+```ts
+// app.ts: with the other imports
+import { SignJWT, jwtVerify } from "jose";
+
+// app.ts: near the other helpers
+const ACCESS_SECONDS = 15 * 60;
+const jwtKey = new TextEncoder().encode(config.jwtSecret);
+const refreshSchema = z.object({ refreshToken: z.string().min(1).max(200) });
+
+async function issueTokens(db: Pool | PoolClient, userId: number, familyId: string | null) {
+  const accessToken = await new SignJWT()
+    .setProtectedHeader({ alg: "HS256" })
+    .setSubject(String(userId))
+    .setIssuedAt()
+    .setExpirationTime(`${ACCESS_SECONDS}s`)
+    .sign(jwtKey);
+  const refreshToken = randomBytes(32).toString("hex");
+  await db.query(
+    `insert into refresh_tokens (user_id, family_id, token_hash, expires_at)
+     values ($1, coalesce($2::uuid, gen_random_uuid()), $3, now() + interval '30 days')`,
+    [userId, familyId, hashToken(refreshToken)],
+  );
+  return { accessToken, refreshToken, expiresIn: ACCESS_SECONDS };
+}
+```
+
+</Code>
+
+<Code python>
+
+```python
+# main.py: with the other imports
+import jwt
+from datetime import timedelta
+
+# main.py: near the other helpers
+ACCESS_SECONDS = 15 * 60
+
+
+class RefreshBody(BaseModel):
+    refreshToken: Annotated[str, StringConstraints(min_length=1, max_length=200)]
+
+
+def issue_tokens(conn, user_id: int, family_id) -> dict:
+    now = datetime.now(timezone.utc)
+    claims = {"sub": str(user_id), "iat": now, "exp": now + timedelta(seconds=ACCESS_SECONDS)}
+    access_token = jwt.encode(claims, JWT_SECRET, algorithm="HS256")
+    refresh_token = secrets.token_hex(32)
+    conn.execute(
+        "insert into refresh_tokens (user_id, family_id, token_hash, expires_at) "
+        "values (%s, coalesce(%s::uuid, gen_random_uuid()), %s, now() + interval '30 days')",
+        (user_id, family_id, hash_token(refresh_token)),
+    )
+    return {"accessToken": access_token, "refreshToken": refresh_token, "expiresIn": ACCESS_SECONDS}
+```
+
+</Code>
+
+<Code go>
+
+```go
+// app.go: add to the imports
+"github.com/golang-jwt/jwt/v5"
+```
+
+```go
+// app.go: near the other helpers
+const accessSeconds = 15 * 60
+
+type tokenPair struct {
+	AccessToken  string `json:"accessToken"`
+	RefreshToken string `json:"refreshToken"`
+	ExpiresIn    int    `json:"expiresIn"`
+}
+
+type refreshBody struct {
+	RefreshToken string `json:"refreshToken"`
+}
+
+// execer is what pool and a transaction share, so issueTokens works with both.
+type execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// familyID is nil for a new sign-in, or the family a refreshed token belongs to.
+func issueTokens(ctx context.Context, db execer, userID int, familyID any) (tokenPair, error) {
+	now := time.Now()
+	claims := jwt.RegisteredClaims{
+		Subject:   strconv.Itoa(userID),
+		IssuedAt:  jwt.NewNumericDate(now),
+		ExpiresAt: jwt.NewNumericDate(now.Add(accessSeconds * time.Second)),
+	}
+	access, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(config.jwtSecret))
+	if err != nil {
+		return tokenPair{}, err
+	}
+	random := make([]byte, 32)
+	rand.Read(random)
+	refresh := hex.EncodeToString(random)
+	_, err = db.Exec(ctx,
+		`insert into refresh_tokens (user_id, family_id, token_hash, expires_at)
+		 values ($1, coalesce($2::uuid, gen_random_uuid()), $3, now() + interval '30 days')`,
+		userID, familyID, hashToken(refresh),
+	)
+	return tokenPair{access, refresh, accessSeconds}, err
+}
+
+func readRefreshToken(r *http.Request) (string, error) {
+	var body refreshBody
+	if err := readBody(r, &body); err != nil {
+		return "", err
+	}
+	return body.RefreshToken, checkLength("refreshToken", body.RefreshToken, 1, 200)
+}
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: with the other imports
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
+```
+
+```rust
+// src/app.rs: near the other helpers
+const ACCESS_SECONDS: i64 = 15 * 60;
+
+#[derive(Serialize, Deserialize)]
+struct Claims {
+    sub: String,
+    iat: i64,
+    exp: i64,
+}
+
+#[derive(Deserialize)]
+struct RefreshBody {
+    #[serde(default, rename = "refreshToken")]
+    refresh_token: String,
+}
+
+// family_id is None for a new sign-in, or the family a refreshed token belongs to.
+async fn issue_tokens(
+    conn: &mut sqlx::PgConnection,
+    secret: &str,
+    user_id: i32,
+    family_id: Option<String>,
+) -> Result<Value, AppError> {
+    let now = Utc::now().timestamp();
+    let claims = Claims {
+        sub: user_id.to_string(),
+        iat: now,
+        exp: now + ACCESS_SECONDS,
+    };
+    let key = EncodingKey::from_secret(secret.as_bytes())?;
+    let access_token = jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &key)?;
+    let refresh_token = hex::encode(rand::random::<[u8; 32]>());
+    sqlx::query(
+        "insert into refresh_tokens (user_id, family_id, token_hash, expires_at)
+         values ($1, coalesce($2::uuid, gen_random_uuid()), $3, now() + interval '30 days')",
+    )
+    .bind(user_id)
+    .bind(family_id)
+    .bind(hash_token(&refresh_token))
+    .execute(conn)
+    .await?;
+    Ok(json!({ "accessToken": access_token, "refreshToken": refresh_token, "expiresIn": ACCESS_SECONDS }))
+}
+
+fn read_refresh_token(body: Result<Json<Value>, JsonRejection>) -> Result<String, AppError> {
+    let body: RefreshBody = read_body(body)?;
+    check_length("refreshToken", &body.refresh_token, 1, 200)?;
+    Ok(body.refresh_token)
+}
+```
+
+</Code>
+
+### 4. Add the routes
+
+`/v2/token` checks the password like `/login`, behind the same T21 limit. `/v2/token/refresh` marks the old refresh token as used and issues a new pair in the same family. If the token was **already** used, someone kept a copy: the whole family is deleted and both callers must sign in again. `/v2/logout` deletes the family.
+
+<Code node>
+
+```ts
+// app.ts: add above the 404 handler
+app.post("/v2/token", authLimit, async (req, res) => {
+  const { email, password } = loginSchema.parse(req.body);
+  const found = await pool.query<{ id: number; password_hash: string | null }>(
+    "select id, password_hash from users where email = $1",
+    [email],
+  );
+  const user = found.rows[0];
+  if (!user || !user.password_hash || !(await argon2.verify(user.password_hash, password))) {
+    throw new HttpError(401, "Wrong email or password");
+  }
+  res.json(await issueTokens(pool, user.id, null));
+});
+
+app.post("/v2/token/refresh", async (req, res) => {
+  const { refreshToken } = refreshSchema.parse(req.body);
+  const tokens = await inTransaction(async (client) => {
+    const found = await client.query<{ user_id: number; family_id: string; used_at: Date | null }>(
+      "select user_id, family_id, used_at from refresh_tokens where token_hash = $1 and expires_at > now() for update",
+      [hashToken(refreshToken)],
+    );
+    const row = found.rows[0];
+    if (!row) {
+      throw new HttpError(401, "Invalid refresh token");
+    }
+    if (row.used_at) {
+      await client.query("delete from refresh_tokens where family_id = $1", [row.family_id]);
+      return null; // commit the delete, then answer 401 below
+    }
+    await client.query("update refresh_tokens set used_at = now() where token_hash = $1", [hashToken(refreshToken)]);
+    return issueTokens(client, row.user_id, row.family_id);
+  });
+  if (!tokens) {
+    throw new HttpError(401, "Refresh token reused");
+  }
+  res.json(tokens);
+});
+
+app.post("/v2/logout", async (req, res) => {
+  const { refreshToken } = refreshSchema.parse(req.body);
+  await pool.query(
+    "delete from refresh_tokens where family_id = (select family_id from refresh_tokens where token_hash = $1)",
+    [hashToken(refreshToken)],
+  );
+  res.status(204).end();
+});
+```
+
+</Code>
+
+<Code python>
+
+```python
+# main.py
+@app.post("/v2/token", dependencies=[Depends(auth_limit)])
+def create_tokens(body: LoginBody):
+    with connect() as conn:
+        user = conn.execute("select id, password_hash from users where email = %s", (body.email,)).fetchone()
+    if user is None or user["password_hash"] is None:
+        raise HTTPException(status_code=401, detail="Wrong email or password")
+    try:
+        hasher.verify(user["password_hash"], body.password)
+    except VerifyMismatchError:
+        raise HTTPException(status_code=401, detail="Wrong email or password")
+    with connect() as conn:
+        return issue_tokens(conn, user["id"], None)
+
+
+@app.post("/v2/token/refresh")
+def refresh_tokens(body: RefreshBody):
+    reused = False
+    with connect() as conn:
+        row = conn.execute(
+            "select user_id, family_id, used_at from refresh_tokens "
+            "where token_hash = %s and expires_at > now() for update",
+            (hash_token(body.refreshToken),),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=401, detail="Invalid refresh token")
+        if row["used_at"] is not None:
+            conn.execute("delete from refresh_tokens where family_id = %s", (row["family_id"],))
+            reused = True  # the delete commits when the block ends
+        else:
+            conn.execute("update refresh_tokens set used_at = now() where token_hash = %s", (hash_token(body.refreshToken),))
+            tokens = issue_tokens(conn, row["user_id"], row["family_id"])
+    if reused:
+        raise HTTPException(status_code=401, detail="Refresh token reused")
+    return tokens
+
+
+@app.post("/v2/logout", status_code=204)
+def logout(body: RefreshBody):
+    with connect() as conn:
+        conn.execute(
+            "delete from refresh_tokens where family_id = (select family_id from refresh_tokens where token_hash = %s)",
+            (hash_token(body.refreshToken),),
+        )
+```
+
+</Code>
+
+<Code go>
+
+```go
+// app.go
+func createTokens(w http.ResponseWriter, r *http.Request) error {
+	var body loginBody
+	if err := readBody(r, &body); err != nil {
+		return err
+	}
+	email, err := cleanEmail(body.Email)
+	if err != nil {
+		return err
+	}
+	if err := checkLength("password", body.Password, 1, 200); err != nil {
+		return err
+	}
+	wrong := httpError{http.StatusUnauthorized, "Wrong email or password"}
+	var id int
+	var passwordHash *string
+	err = pool.QueryRow(r.Context(), "select id, password_hash from users where email = $1", email).Scan(&id, &passwordHash)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && passwordHash == nil) {
+		return wrong
+	}
+	if err != nil {
+		return err
+	}
+	match, err := argon2id.ComparePasswordAndHash(body.Password, *passwordHash)
+	if err != nil {
+		return err
+	}
+	if !match {
+		return wrong
+	}
+	pair, err := issueTokens(r.Context(), pool, id, nil)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, pair)
+	return nil
+}
+
+func refreshTokens(w http.ResponseWriter, r *http.Request) error {
+	token, err := readRefreshToken(r)
+	if err != nil {
+		return err
+	}
+	var pair tokenPair
+	reused := false
+	err = pgx.BeginFunc(r.Context(), pool, func(tx pgx.Tx) error {
+		var userID int
+		var familyID string
+		var usedAt *time.Time
+		err := tx.QueryRow(r.Context(),
+			"select user_id, family_id, used_at from refresh_tokens where token_hash = $1 and expires_at > now() for update",
+			hashToken(token),
+		).Scan(&userID, &familyID, &usedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return httpError{http.StatusUnauthorized, "Invalid refresh token"}
+		}
+		if err != nil {
+			return err
+		}
+		if usedAt != nil {
+			reused = true // returning nil commits the delete
+			_, err = tx.Exec(r.Context(), "delete from refresh_tokens where family_id = $1", familyID)
+			return err
+		}
+		if _, err := tx.Exec(r.Context(), "update refresh_tokens set used_at = now() where token_hash = $1", hashToken(token)); err != nil {
+			return err
+		}
+		pair, err = issueTokens(r.Context(), tx, userID, familyID)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if reused {
+		return httpError{http.StatusUnauthorized, "Refresh token reused"}
+	}
+	writeJSON(w, http.StatusOK, pair)
+	return nil
+}
+
+func logout(w http.ResponseWriter, r *http.Request) error {
+	token, err := readRefreshToken(r)
+	if err != nil {
+		return err
+	}
+	_, err = pool.Exec(r.Context(),
+		"delete from refresh_tokens where family_id = (select family_id from refresh_tokens where token_hash = $1)",
+		hashToken(token),
+	)
+	if err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+```
+
+```go
+// app.go: in newApp, next to the other routes
+mux.Handle("POST /v2/token", authLimit(route(createTokens)))
+mux.Handle("POST /v2/token/refresh", route(refreshTokens))
+mux.Handle("POST /v2/logout", route(logout))
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs
+async fn create_tokens(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Value>, AppError> {
+    let body: Login = read_body(body)?;
+    let email = clean_email(&body.email)?;
+    check_length("password", &body.password, 1, 200)?;
+
+    let wrong = || AppError::new(StatusCode::UNAUTHORIZED, "Wrong email or password");
+    let found: Option<(i32, Option<String>)> =
+        sqlx::query_as("select id, password_hash from users where email = $1")
+            .bind(email)
+            .fetch_optional(&state.pool)
+            .await?;
+    let Some((id, Some(password_hash))) = found else {
+        return Err(wrong());
+    };
+    if !verify_password(body.password, password_hash).await? {
+        return Err(wrong());
+    }
+    let mut conn = state.pool.acquire().await?;
+    let tokens = issue_tokens(&mut conn, &state.config.jwt_secret, id, None).await?;
+    Ok(Json(tokens))
+}
+
+async fn refresh_tokens(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Value>, AppError> {
+    let token = read_refresh_token(body)?;
+    let mut tx = state.pool.begin().await?;
+    let found: Option<(i32, String, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "select user_id, family_id::text, used_at from refresh_tokens
+         where token_hash = $1 and expires_at > now() for update",
+    )
+    .bind(hash_token(&token))
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((user_id, family_id, used_at)) = found else {
+        return Err(AppError::new(StatusCode::UNAUTHORIZED, "Invalid refresh token"));
+    };
+    if used_at.is_some() {
+        sqlx::query("delete from refresh_tokens where family_id = $1::uuid")
+            .bind(&family_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?; // keep the delete, then refuse
+        return Err(AppError::new(StatusCode::UNAUTHORIZED, "Refresh token reused"));
+    }
+    sqlx::query("update refresh_tokens set used_at = now() where token_hash = $1")
+        .bind(hash_token(&token))
+        .execute(&mut *tx)
+        .await?;
+    let tokens = issue_tokens(&mut tx, &state.config.jwt_secret, user_id, Some(family_id)).await?;
+    tx.commit().await?;
+    Ok(Json(tokens))
+}
+
+async fn logout(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<StatusCode, AppError> {
+    let token = read_refresh_token(body)?;
+    sqlx::query(
+        "delete from refresh_tokens where family_id = (select family_id from refresh_tokens where token_hash = $1)",
+    )
+    .bind(hash_token(&token))
+    .execute(&state.pool)
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+```
+
+```rust
+// src/app.rs: in the Router::new() chain, above the /login line (which uses up auth_limit)
+.route("/v2/token", post(create_tokens).route_layer(auth_limit.clone()))
+.route("/v2/token/refresh", post(refresh_tokens))
+.route("/v2/logout", post(logout))
+```
+
+</Code>
+
+### 5. Accept the access token
+
+A JWT has three parts separated by dots; your session tokens are hex, with no dots. One check sends each kind down its own path, so every route that uses `requireLogin` / `current_user_id` accepts both.
+
+<Code node>
+
+```ts
+// app.ts: in requireLogin, right after the line that reads the token
+if (token.split(".").length === 3) {
+  try {
+    const { payload } = await jwtVerify(token, jwtKey, { algorithms: ["HS256"] });
+    res.locals.userId = Number(payload.sub);
+    res.locals.tokenHash = "";
+  } catch {
+    throw new HttpError(401, "Missing or invalid token");
+  }
+  return next();
+}
+```
+
+</Code>
+
+<Code python>
+
+```python
+# main.py: in current_session, right after the line that reads the token
+    if token.count(".") == 2:
+        try:
+            claims = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+        except jwt.InvalidTokenError:
+            raise HTTPException(status_code=401, detail="Missing or invalid token")
+        return {"user_id": int(claims["sub"]), "token_hash": ""}
+```
+
+</Code>
+
+<Code go>
+
+```go
+// app.go: in requireLogin, right after the line that trims the token
+if strings.Count(token, ".") == 2 {
+	claims := &jwt.RegisteredClaims{}
+	_, err := jwt.ParseWithClaims(token, claims, func(*jwt.Token) (any, error) {
+		return []byte(config.jwtSecret), nil
+	}, jwt.WithValidMethods([]string{"HS256"}))
+	id, convErr := strconv.Atoi(claims.Subject)
+	if err != nil || convErr != nil {
+		return httpError{http.StatusUnauthorized, "Missing or invalid token"}
+	}
+	ctx := context.WithValue(r.Context(), userIDKey, id)
+	ctx = context.WithValue(ctx, tokenHashKey, "")
+	next.ServeHTTP(w, r.WithContext(ctx))
+	return nil
+}
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: in require_login, right after the empty-token check
+if token.matches('.').count() == 2 {
+    let key = DecodingKey::from_secret(state.config.jwt_secret.as_bytes())?;
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.leeway = 0; // the default allows 60 seconds past exp
+    let checked = jsonwebtoken::decode::<Claims>(token, &key, &validation);
+    let user_id = checked.ok().and_then(|data| data.claims.sub.parse::<i32>().ok());
+    let Some(user_id) = user_id else {
+        return Err(wrong());
+    };
+    request.extensions_mut().insert(UserId(user_id));
+    request.extensions_mut().insert(TokenHash(String::new()));
+    return Ok(next.run(request).await);
+}
+```
+
+</Code>
+
+`/ws?token=` (T32) still reads the `sessions` table, so sockets keep using a token from `/login`.
+
+### 6. Revoke refresh tokens with the password
+
+T17 deletes sessions when the password is reset or changed. Refresh tokens must go too, or a stolen one keeps working for 30 days.
+
+<Code node>
+
+```ts
+// app.ts: in both /password/reset and /password/change, above the line that deletes sessions
+await client.query("delete from refresh_tokens where user_id = $1", [userId]);
+```
+
+</Code>
+
+<Code python>
+
+```python
+# main.py: in reset_password, above the line that deletes sessions
+        conn.execute("delete from refresh_tokens where user_id = %s", (used["user_id"],))
+```
+
+```python
+# main.py: in change_password, above the line that deletes sessions
+        conn.execute("delete from refresh_tokens where user_id = %s", (session["user_id"],))
+```
+
+</Code>
+
+<Code go>
+
+```go
+// app.go: in both resetPassword and changePassword, above the line that deletes sessions
+if _, err := tx.Exec(r.Context(), "delete from refresh_tokens where user_id = $1", id); err != nil {
+	return err
+}
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: in reset_password, above the query that deletes sessions
+sqlx::query("delete from refresh_tokens where user_id = $1")
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+```
+
+```rust
+// src/app.rs: in change_password, above the query that deletes sessions
+sqlx::query("delete from refresh_tokens where user_id = $1")
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+```
+
+</Code>
+
+An access token that's already out keeps working until it expires: that's the 15 minutes you accepted.
+
+## Check it works
+
+Get a pair (on Windows, use `curl.exe` and a `body.json` file, as in T21):
+
+```bash
+curl -s -X POST http://localhost:3000/v2/token -H "Content-Type: application/json" -d '{"email":"demo@example.com","password":"correct horse battery"}'
+```
+
+```json
+{"accessToken":"eyJhbGciOiJIUzI1NiJ9...","refreshToken":"5f0c...","expiresIn":900}
+```
+
+Use the access token like a session token. `GET /v2/notes` answers `200`:
+
+```bash
+curl -s http://localhost:3000/v2/notes -H "Authorization: Bearer PASTE_ACCESS_TOKEN_HERE"
+```
+
+Refresh twice with the **same** refresh token:
+
+```bash
+curl -s -X POST http://localhost:3000/v2/token/refresh -H "Content-Type: application/json" -d '{"refreshToken":"PASTE_REFRESH_TOKEN_HERE"}'
+curl -s -X POST http://localhost:3000/v2/token/refresh -H "Content-Type: application/json" -d '{"refreshToken":"PASTE_REFRESH_TOKEN_HERE"}'
+```
+
+The first returns a new pair. The second answers `401` `{"error":"Refresh token reused"}`, and now the new refresh token from the first call answers `401` `{"error":"Invalid refresh token"}` too.
+
+The middle part of an access token is plain base64. Decode it (in Git Bash on Windows) to see `{"sub":"1","iat":...,"exp":...}`: anyone can read it, so never put a secret in it.
+
+```bash
+echo PASTE_ACCESS_TOKEN_HERE | cut -d. -f2 | base64 -d
+```
+
+## Going further
+
+- **Browsers.** Keep the refresh token in an `HttpOnly`, `Secure`, `SameSite=Strict` cookie that only `/v2/token/refresh` reads, so page scripts can't steal it. The access token can live in memory.
+- **Other services.** With an asymmetric key (`RS256` or `EdDSA`), other services check tokens with the public key and never hold the secret.
+
+## Try it
+
+1. Set the access token's life to 10 seconds, get a pair, and wait 15 seconds. What does `/v2/notes` answer? What does the client do next?
+2. Call `/v2/token` twice, as two devices. Reuse a refresh token from the first. Is the second device still signed in? Why?
+3. Write the one SQL line for "sign out of every device", and decide which route it belongs in.

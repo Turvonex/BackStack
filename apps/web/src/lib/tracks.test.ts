@@ -170,6 +170,9 @@ describe("findCodePairProblems", () => {
   });
 });
 
+// Section 9, "Production patterns": each lesson is added here as it is written.
+const SECTION_9 = ["40-sessions-vs-tokens"];
+
 describe("repository content", () => {
   let lessons: Awaited<ReturnType<typeof listTrackLessons>> = [];
   const tracksDir = path.join(defaultContentRoot(), "tracks");
@@ -180,6 +183,14 @@ describe("repository content", () => {
 
   it.skipIf(skip)("orders are exactly 1..N with no gaps", () => {
     expect(lessons.map((l) => l.order)).toEqual(lessons.map((_, i) => i + 1));
+  });
+  it.skipIf(skip)("Section 9 lessons exist in order, in section 9", () => {
+    SECTION_9.forEach((slug, i) => {
+      const found = lessons.find((l) => l.slug === slug);
+      expect(found, slug).toBeDefined();
+      expect(found!.order, slug).toBe(40 + i);
+      expect(found!.section, slug).toBe(9);
+    });
   });
   it.skipIf(skip)("sections never go down as order goes up", () => {
     for (let i = 1; i < lessons.length; i++) expect(lessons[i].section, lessons[i].slug).toBeGreaterThanOrEqual(lessons[i - 1].section);
