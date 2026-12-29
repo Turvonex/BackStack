@@ -1,0 +1,303 @@
+---
+slug: "42-http-caching-with-etags"
+order: 42
+section: 9
+title:
+  en: "HTTP caching with ETags"
+summary: "Send an ETag with each note, answer 304 Not Modified when the client already has it, and refuse a PATCH based on an old copy with 412."
+estimatedMinutes: 15
+quiz:
+  - q: "How does a 304 differ from a Redis cache hit (T20)?"
+    options: ["They're the same","Redis saves the database work on the server; a 304 also saves sending the body, because the client keeps its copy","A 304 skips the login check"]
+    answer: 1
+    why: "The server still checks the token and finds the note, so a 304 is never stale or leaked. It just doesn't send what the client already has."
+  - q: "What's the difference between Cache-Control: no-cache and no-store?"
+    options: ["None","no-cache: you may keep a copy but must check with the server before using it; no-store: don't keep a copy at all","no-store is faster"]
+    answer: 1
+    why: "no-cache plus an ETag is what makes 304 possible. Use no-store for answers that should never touch a disk, such as tokens."
+  - q: "Two people open the same note and both save an edit. What does If-Match prevent?"
+    options: ["Both saves","The second save silently overwriting the first: it carries the old tag and gets 412","Reading the note"]
+    answer: 1
+    why: "That's a lost update. With 412, the second client reloads the note, sees the change and decides what to do."
+---
+
+**Goal:** `GET /v2/notes/:id` sends an `ETag` and answers `304 Not Modified`, with no body, when the client already has that version. A `PATCH` with an old tag in `If-Match` answers `412` `{"error":"Note changed"}`.
+
+## Steps
+
+### 1. Tag a note
+
+The tag is a short hash of the note's id and text, so it changes exactly when the note does. The quotes are part of the value.
+
+<Code node>
+
+```ts
+// app.ts: near the other helpers
+function noteETag(id: number, text: string) {
+  return `"${createHash("sha256").update(`${id}:${text}`).digest("hex").slice(0, 16)}"`;
+}
+```
+
+</Code>
+
+<Code python>
+
+```python
+# main.py: near the other helpers
+def note_etag(note_id: int, text: str) -> str:
+    return '"' + hashlib.sha256(f"{note_id}:{text}".encode()).hexdigest()[:16] + '"'
+```
+
+</Code>
+
+<Code go>
+
+```go
+// app.go: near the other helpers
+func noteETag(id int, text string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%s", id, text)))
+	return `"` + hex.EncodeToString(sum[:])[:16] + `"`
+}
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: change the header import line to add ETAG, CACHE_CONTROL, IF_MATCH and IF_NONE_MATCH
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, LINK, RETRY_AFTER};
+```
+
+```rust
+// src/app.rs: near the other helpers
+fn note_etag(id: i32, text: &str) -> String {
+    let digest = hex::encode(Sha256::digest(format!("{id}:{text}").as_bytes()));
+    format!("\"{}\"", &digest[..16])
+}
+```
+
+</Code>
+
+### 2. Answer 304 when nothing changed
+
+`no-cache` tells the client to keep its copy but check before using it, and `private` keeps shared caches out. The login check and the lookup still run, so a deleted note answers `404`, never `304`.
+
+<Code node>
+
+```ts
+// app.ts: in notesRouter, replace the GET /:id route
+router.get("/:id", async (req, res) => {
+  const { row, hit } = await findNote(res.locals.userId, parseId(req.params.id));
+  const tag = noteETag(row.id, row.text);
+  res.set({ ETag: tag, "Cache-Control": "private, no-cache" });
+  if (req.get("If-None-Match") === tag) {
+    return res.status(304).end();
+  }
+  res.set("X-Cache", hit ? "HIT" : "MISS").json(present(row, version));
+});
+```
+
+</Code>
+
+<Code python>
+
+```python
+    # main.py: in notes_router, replace read_note
+    @router.get("/{note_id}")
+    def read_note(
+        note_id: int,
+        response: Response,
+        user_id: Annotated[int, Depends(current_user_id)],
+        if_none_match: Annotated[str | None, Header()] = None,
+    ):
+        if note_id < 1 or note_id > 2147483647:
+            raise HTTPException(status_code=400, detail="id must be a whole number from 1 to 2147483647")
+        row, hit = find_note(user_id, note_id)
+        tag = note_etag(row["id"], row["text"])
+        validators = {"ETag": tag, "Cache-Control": "private, no-cache"}
+        if if_none_match == tag:
+            return Response(status_code=304, headers=validators)
+        response.headers.update(validators)
+        response.headers["X-Cache"] = "HIT" if hit else "MISS"
+        return present(row, version)
+```
+
+</Code>
+
+<Code go>
+
+```go
+// app.go: replace readNote
+func readNote(version int) route {
+	return func(w http.ResponseWriter, r *http.Request) error {
+		id, err := parseID(r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		row, hit, err := findNote(r.Context(), userID(r), id)
+		if err != nil {
+			return err
+		}
+		tag := noteETag(row.ID, row.Text)
+		w.Header().Set("ETag", tag)
+		w.Header().Set("Cache-Control", "private, no-cache")
+		if r.Header.Get("If-None-Match") == tag {
+			w.WriteHeader(http.StatusNotModified)
+			return nil
+		}
+		if hit {
+			w.Header().Set("X-Cache", "HIT")
+		} else {
+			w.Header().Set("X-Cache", "MISS")
+		}
+		writeJSON(w, http.StatusOK, present(row, version))
+		return nil
+	}
+}
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: replace read_note
+async fn read_note(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    Extension(Version(version)): Extension<Version>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let id = parse_id(&id)?;
+    let (row, hit) = find_note(&state, user_id, id).await?;
+    let tag = note_etag(row.id, &row.text);
+    let validators = [(ETAG, tag.clone()), (CACHE_CONTROL, "private, no-cache".to_string())];
+    let sent = headers.get(IF_NONE_MATCH).and_then(|value| value.to_str().ok());
+    if sent == Some(tag.as_str()) {
+        return Ok((StatusCode::NOT_MODIFIED, validators).into_response());
+    }
+    let cache_header = [("X-Cache", if hit { "HIT" } else { "MISS" })];
+    Ok((validators, cache_header, Json(present(row, version))).into_response())
+}
+```
+
+</Code>
+
+<Only node>
+
+Express already sends a weak `ETag` (`W/"..."`) on every JSON answer. Setting your own replaces it on this route.
+
+</Only>
+
+### 3. Refuse a PATCH based on an old copy
+
+<Only python>
+
+Add `if_match: Annotated[str | None, Header()] = None` as the last parameter of `update_note`.
+
+</Only>
+
+<Only rust>
+
+Add `headers: HeaderMap,` to the parameters of `update_note`, before `body`.
+
+</Only>
+
+<Code node>
+
+```ts
+// app.ts: in the PATCH route, right after the line that parses the body
+const ifMatch = req.get("If-Match");
+if (ifMatch) {
+  const { row } = await findNote(res.locals.userId, id);
+  if (noteETag(row.id, row.text) !== ifMatch) {
+    throw new HttpError(412, "Note changed");
+  }
+}
+```
+
+</Code>
+
+<Code python>
+
+```python
+        # main.py: at the top of update_note
+        if if_match:
+            row, _hit = find_note(user_id, note_id)
+            if note_etag(row["id"], row["text"]) != if_match:
+                raise HTTPException(status_code=412, detail="Note changed")
+```
+
+</Code>
+
+<Code go>
+
+```go
+// app.go: in updateNote, right after readNoteText
+if ifMatch := r.Header.Get("If-Match"); ifMatch != "" {
+	row, _, err := findNote(r.Context(), userID(r), id)
+	if err != nil {
+		return err
+	}
+	if noteETag(row.ID, row.Text) != ifMatch {
+		return httpError{http.StatusPreconditionFailed, "Note changed"}
+	}
+}
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: in update_note, right after read_note_text
+if let Some(if_match) = headers.get(IF_MATCH).and_then(|value| value.to_str().ok()) {
+    let (row, _) = find_note(&state, user_id, id).await?;
+    if note_etag(row.id, &row.text) != if_match {
+        return Err(AppError::new(StatusCode::PRECONDITION_FAILED, "Note changed"));
+    }
+}
+```
+
+</Code>
+
+Without `If-Match`, PATCH works as before.
+
+## Check it works
+
+```bash
+curl -i http://localhost:3000/v2/notes/PASTE_ID_HERE -H "Authorization: Bearer PASTE_TOKEN_HERE"
+```
+
+The answer has `ETag: "9c1d0e5b7a2f4c3e"` (yours differs) and `Cache-Control: private, no-cache`. Send the tag back:
+
+```bash
+curl -i http://localhost:3000/v2/notes/PASTE_ID_HERE -H "Authorization: Bearer PASTE_TOKEN_HERE" -H 'If-None-Match: "PASTE_ETAG_HERE"'
+```
+
+`HTTP/1.1 304 Not Modified`, with no body. In Windows PowerShell, write the header as `-H 'If-None-Match: \"PASTE_ETAG_HERE\"'` with `curl.exe`.
+
+Change the note with a PATCH, then send another PATCH with the **old** tag:
+
+```bash
+curl -X PATCH http://localhost:3000/v2/notes/PASTE_ID_HERE -H "Authorization: Bearer PASTE_TOKEN_HERE" -H 'If-Match: "PASTE_OLD_ETAG_HERE"' -H "Content-Type: application/json" -d '{"text":"overwrite"}'
+```
+
+```json
+{"error":"Note changed"}
+```
+
+with status `412`.
+
+## Going further
+
+- **Closing the gap.** Two PATCHes with the same tag at the same moment can both pass the check. To rule that out, read the note `for update` and update it in one transaction (T29).
+- **Lists.** A tag for a whole page of `GET /v2/notes` lets a client skip reloading a list that hasn't changed.
+
+## Try it
+
+1. Send `If-None-Match: *`. What does the standard say it means, and what does your API answer?
+2. Make `PATCH` require `If-Match`: answer `428 Precondition Required` when it's missing.
+3. `GET /v1/notes/:id` and `/v2/notes/:id` send the same tag but different bodies. Why is that safe here?
