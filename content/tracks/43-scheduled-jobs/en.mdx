@@ -1,0 +1,312 @@
+---
+slug: "43-scheduled-jobs"
+order: 43
+section: 9
+title:
+  en: "Scheduled jobs"
+summary: "Run a job on a schedule inside the worker: every minute, delete notes that were soft-deleted over 30 days ago, with a Redis lock so two worker copies run it once."
+estimatedMinutes: 20
+quiz:
+  - q: "Why not add a cron entry on each server instead?"
+    options: ["Cron can't run SQL","With two copies (T38), each server's cron would run the job, and the schedule would live outside the code you deploy","Cron only runs once a day"]
+    answer: 1
+    why: "The schedule in the worker ships with the code and runs wherever the worker runs. The lock makes sure only one copy does the work."
+  - q: "The lock expires after 55 seconds. What does the expiry protect against?"
+    options: ["Slow SQL","A copy that takes the lock and crashes: without an expiry, no copy would ever run the job again","Redis running out of memory"]
+    answer: 1
+    why: "55 seconds is shorter than the one-minute schedule, so the lock is always free again by the next tick."
+  - q: "What does the schedule 0 * * * * mean?"
+    options: ["Every second","Minute 0 of every hour, so once an hour","Never"]
+    answer: 1
+    why: "The five fields are minute, hour, day of month, month and day of week. * means every value. Use it for this job in production."
+---
+
+**Goal:** the worker (T23) runs a job every minute that deletes, for good, every note soft-deleted more than 30 days ago (T41) and logs `purged N notes`. When two copies of the worker run, a Redis lock lets only one of them do it.
+
+## Steps
+
+### 1. Install a scheduler
+
+<Code node>
+
+```bash
+npm install node-cron@4.7.0
+```
+
+</Code>
+
+<Code python>
+
+```bash
+pip install APScheduler==3.11.4
+```
+
+Add `APScheduler` to `requirements.txt`.
+
+</Code>
+
+<Code go>
+
+```bash
+go get github.com/robfig/cron/v3@v3.0.1
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo add tokio-cron-scheduler@0.15.1
+```
+
+</Code>
+
+### 2. Add the job to the worker
+
+`SET purge:lock <id> NX EX 55` succeeds only if the key doesn't exist, so on each tick one copy takes the lock and the other skips. The lock expires after 55 seconds, before the next tick, so a copy that crashes can't block the job.
+
+<Code node>
+
+```ts
+// worker.ts: change the import from ./app, and add these imports
+import { randomUUID } from "node:crypto";
+import cron from "node-cron";
+import { pool, redis, sendResetEmail } from "./app";
+```
+
+```ts
+// worker.ts: above main()
+const workerId = randomUUID();
+// brPop below holds the redis connection, so the lock gets its own
+const lockClient = redis.duplicate();
+
+async function purgeDeletedNotes() {
+  const locked = await lockClient.set("purge:lock", workerId, {
+    condition: "NX",
+    expiration: { type: "EX", value: 55 },
+  });
+  if (!locked) {
+    console.log("purge skipped: another copy holds the lock");
+    return;
+  }
+  const result = await pool.query("delete from notes where deleted_at < now() - interval '30 days'");
+  console.log(`purged ${result.rowCount} notes`);
+}
+```
+
+```ts
+// worker.ts: at the top of main(), before the loop
+await lockClient.connect();
+cron.schedule("* * * * *", () => {
+  purgeDeletedNotes().catch((error) => console.error("purge failed:", error.message));
+});
+```
+
+</Code>
+
+<Code python>
+
+```python
+# worker.py: change the import from main, and add these imports
+import uuid
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+
+from main import connect, redis_client, send_reset_email
+```
+
+```python
+# worker.py: above the line that prints "Worker waiting for jobs"
+WORKER_ID = str(uuid.uuid4())
+
+
+def purge_deleted_notes() -> None:
+    if not redis_client.set("purge:lock", WORKER_ID, nx=True, ex=55):
+        print("purge skipped: another copy holds the lock", flush=True)
+        return
+    with connect() as conn:
+        count = conn.execute("delete from notes where deleted_at < now() - interval '30 days'").rowcount
+    print(f"purged {count} notes", flush=True)
+
+
+scheduler = BackgroundScheduler()
+scheduler.add_job(purge_deleted_notes, CronTrigger.from_crontab("* * * * *"))
+scheduler.start()
+```
+
+</Code>
+
+<Code go>
+
+```go
+// worker.go: add to the imports
+"github.com/google/uuid"
+"github.com/robfig/cron/v3"
+```
+
+```go
+// worker.go: above runWorker
+var workerID = uuid.NewString()
+
+func purgeDeletedNotes() {
+	ctx := context.Background()
+	locked, err := cache.SetNX(ctx, "purge:lock", workerID, 55*time.Second).Result()
+	if err != nil {
+		log.Println("purge failed:", err)
+		return
+	}
+	if !locked {
+		fmt.Println("purge skipped: another copy holds the lock")
+		return
+	}
+	tag, err := pool.Exec(ctx, "delete from notes where deleted_at < now() - interval '30 days'")
+	if err != nil {
+		log.Println("purge failed:", err)
+		return
+	}
+	fmt.Printf("purged %d notes\n", tag.RowsAffected())
+}
+```
+
+```go
+// worker.go: at the top of runWorker, before the loop
+scheduler := cron.New()
+if _, err := scheduler.AddFunc("* * * * *", purgeDeletedNotes); err != nil {
+	log.Fatal(err)
+}
+scheduler.Start()
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/worker.rs: add to the imports
+use sqlx::PgPool;
+use tokio_cron_scheduler::{Job, JobScheduler, JobSchedulerError};
+```
+
+```rust
+// src/worker.rs: above run_worker
+type JobError = Box<dyn std::error::Error + Send + Sync>;
+
+async fn purge_deleted_notes(pool: &PgPool, client: &Client, worker_id: &str) -> Result<(), JobError> {
+    // work() holds its connection in BRPOP, so the lock gets its own
+    let mut redis = client.get_multiplexed_async_connection().await?;
+    let locked: Option<String> = redis::cmd("SET")
+        .arg("purge:lock")
+        .arg(worker_id)
+        .arg("NX")
+        .arg("EX")
+        .arg(55)
+        .query_async(&mut redis)
+        .await?;
+    if locked.is_none() {
+        println!("purge skipped: another copy holds the lock");
+        return Ok(());
+    }
+    let done = sqlx::query("delete from notes where deleted_at < now() - interval '30 days'")
+        .execute(pool)
+        .await?;
+    println!("purged {} notes", done.rows_affected());
+    Ok(())
+}
+
+async fn start_schedule(pool: PgPool, client: Client) -> Result<JobScheduler, JobSchedulerError> {
+    let worker_id = uuid::Uuid::new_v4().to_string();
+    let scheduler = JobScheduler::new().await?;
+    // this format starts with seconds: second 0 of every minute
+    let job = Job::new_async("0 * * * * *", move |_id, _scheduler| {
+        let (pool, client, worker_id) = (pool.clone(), client.clone(), worker_id.clone());
+        Box::pin(async move {
+            if let Err(error) = purge_deleted_notes(&pool, &client, &worker_id).await {
+                eprintln!("purge failed: {error}");
+            }
+        })
+    })?;
+    scheduler.add(job).await?;
+    scheduler.start().await?;
+    Ok(scheduler)
+}
+```
+
+```rust
+// src/worker.rs: replace the first lines of run_worker, down to the "Worker waiting" line
+pub async fn run_worker(config: &Settings, pool: PgPool) {
+    let client = Client::open(config.redis_url.as_str()).expect("REDIS_URL is not a valid address");
+    // keep the scheduler alive as long as the worker runs
+    let _schedule = match start_schedule(pool, client.clone()).await {
+        Ok(scheduler) => Some(scheduler),
+        Err(error) => {
+            eprintln!("Could not start the schedule: {error}");
+            None
+        }
+    };
+    println!("Worker waiting for jobs");
+```
+
+```rust
+// src/main.rs: pass the pool to the worker
+worker::run_worker(&config, pool.clone()).await;
+```
+
+</Code>
+
+`* * * * *` runs every minute, which is handy now. In production, run it once an hour with `0 * * * *`.
+
+## Check it works
+
+Delete a note through the API, then make it look 31 days old:
+
+```sql
+update notes set deleted_at = now() - interval '31 days' where id = PASTE_ID_HERE;
+```
+
+Start two copies of the worker, in two terminals, as in T23:
+
+<Only node>
+
+```bash
+npx tsx --env-file=.env worker.ts
+```
+
+</Only>
+
+<Only python>
+
+```bash
+python worker.py
+```
+
+</Only>
+
+<Only go>
+
+```bash
+go run . worker
+```
+
+</Only>
+
+<Only rust>
+
+```bash
+cargo run -- worker
+```
+
+</Only>
+
+At the next full minute, one terminal prints `purged 1 notes` and the other `purge skipped: another copy holds the lock`. The note is gone: `select id from notes where id = ...;` returns nothing. A note deleted 29 days ago stays, so it can still be restored.
+
+## Going further
+
+- **Missed ticks.** If every worker is down at that minute, the tick is lost. That's fine for this job, since the next run catches up. For a job that must run (sending invoices), store when it last ran and catch up on start.
+- **Long jobs.** If a run can take longer than the lock, extend the lock while working, or give the job its own lock key with a longer expiry.
+
+## Try it
+
+1. Stop one worker. Does the job still run every minute? What does the other worker print now?
+2. Remove `NX` from the `SET`. What do the two terminals print at the next tick?
+3. Add a row to `audit_log` (T41) for each purged note, with `user_id` left empty. Why does the column allow it?
