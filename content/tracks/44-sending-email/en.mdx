@@ -1,0 +1,335 @@
+---
+slug: "44-sending-email"
+order: 44
+section: 9
+title:
+  en: "Sending email"
+summary: "Send the password reset email over SMTP to Mailpit, a test mail server on your machine, from the worker so the request stays fast."
+estimatedMinutes: 20
+quiz:
+  - q: "Why does the worker send the reset email instead of the request?"
+    options: ["SMTP only works in a worker","The request answers at once; if the mail server is slow or down, the job waits or retries without the user waiting","Email sent from a worker is free"]
+    answer: 1
+    why: "Mail servers can take seconds to answer, or fail. The queue (T23) moves that wait and the retries out of the request."
+  - q: "Why does /password/forgot give the same answer for an email with no account?"
+    options: ["To save sending an email","So nobody can use the form to find out which emails have accounts","Mailpit rejects unknown addresses"]
+    answer: 1
+    why: "A different answer would tell anyone whether an email is signed up (T17). Only the inbox learns the truth."
+  - q: "What do SPF and DKIM do?"
+    options: ["They encrypt the email","SPF lists the servers allowed to send mail for your domain; DKIM signs each email so the receiver can check it","They make delivery faster"]
+    answer: 1
+    why: "Both live in your domain's DNS. Without them, most inboxes put your email in spam or reject it."
+---
+
+**Goal:** the password reset email (T17) goes out over SMTP to Mailpit, a mail server for testing that keeps every email it gets. The worker (T23) still sends it, so `/password/forgot` answers at once.
+
+## Steps
+
+### 1. Start Mailpit
+
+```bash
+docker run -d --rm --name bs-mailpit -p 1025:1025 -p 8025:8025 axllent/mailpit
+```
+
+It takes SMTP on port 1025 and shows its inbox at http://localhost:8025. Nothing leaves your machine.
+
+### 2. Install a mail library
+
+<Code node>
+
+```bash
+npm i nodemailer@11.4.1
+npm i -D @types/nodemailer@8.0.2
+```
+
+</Code>
+
+<Code python>
+
+Nothing to install: `smtplib` and `email` come with Python.
+
+</Code>
+
+<Code go>
+
+Nothing to install: `net/smtp` and `net/mail` come with Go.
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo add lettre@0.11.27 --no-default-features --features builder,smtp-transport,tokio1
+```
+
+Without TLS features, lettre builds no OpenSSL. Mailpit on your machine doesn't need TLS.
+
+</Code>
+
+### 3. Add the mail settings
+
+<Code node>
+
+```ts
+// config.ts: add to the config object
+  smtpHost: process.env.SMTP_HOST ?? "localhost",
+  smtpPort: Number(process.env.SMTP_PORT ?? 1025),
+  mailFrom: process.env.MAIL_FROM ?? "BackStack <no-reply@example.com>",
+```
+
+</Code>
+
+<Code python>
+
+```python
+# config.py
+SMTP_HOST = os.environ.get("SMTP_HOST", "localhost")
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "1025"))
+MAIL_FROM = os.environ.get("MAIL_FROM", "BackStack <no-reply@example.com>")
+```
+
+</Code>
+
+<Code go>
+
+```go
+// config.go: add to the settings struct
+	smtpHost           string
+	smtpPort           string
+	mailFrom           string
+```
+
+```go
+// config.go: add this function
+func envOr(name, fallback string) string {
+	if value := os.Getenv(name); value != "" {
+		return value
+	}
+	return fallback
+}
+```
+
+```go
+// config.go: add these to the settings{...} that loadConfig returns
+smtpHost: envOr("SMTP_HOST", "localhost"), smtpPort: envOr("SMTP_PORT", "1025"), mailFrom: envOr("MAIL_FROM", "BackStack <no-reply@example.com>"),
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/config.rs: add to the Settings struct
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub mail_from: String,
+```
+
+```rust
+// src/config.rs: add these to the Settings { ... } that load_config returns
+        smtp_host: std::env::var("SMTP_HOST").unwrap_or_else(|_| "localhost".to_string()),
+        smtp_port: std::env::var("SMTP_PORT")
+            .ok()
+            .and_then(|port| port.parse().ok())
+            .unwrap_or(1025),
+        mail_from: std::env::var("MAIL_FROM")
+            .unwrap_or_else(|_| "BackStack <no-reply@example.com>".to_string()),
+```
+
+</Code>
+
+The defaults point at Mailpit, so `.env` needs nothing new.
+
+### 4. Send the reset email over SMTP
+
+`sendEmail(to, subject, text)` sends any email. The reset email uses it, and the worker already calls the reset email for each `send-reset-email` job.
+
+<Code node>
+
+```ts
+// app.ts: add to the imports
+import nodemailer from "nodemailer";
+```
+
+```ts
+// app.ts: replace sendResetEmail
+const mailer = nodemailer.createTransport({ host: config.smtpHost, port: config.smtpPort });
+
+export async function sendEmail(to: string, subject: string, text: string) {
+  await mailer.sendMail({ from: config.mailFrom, to, subject, text });
+}
+
+export async function sendResetEmail(email: string, token: string) {
+  const link = `http://localhost:${config.port}/reset-password?token=${token}`;
+  const text = `Open this link to choose a new password. It works once, for 30 minutes:\n\n${link}\n\nIf you didn't ask for this, ignore this email.`;
+  await sendEmail(email, "Reset your password", text);
+}
+```
+
+</Code>
+
+<Code python>
+
+```python
+# main.py: add these imports, and the three new names to the config import
+import smtplib
+from email.message import EmailMessage
+
+from config import DATABASE_URL, JWT_SECRET, MAIL_FROM, PORT, REDIS_URL, SMTP_HOST, SMTP_PORT, WEBHOOK_SECRET
+```
+
+```python
+# main.py: replace send_reset_email
+def send_email(to: str, subject: str, text: str) -> None:
+    message = EmailMessage()
+    message["From"] = MAIL_FROM
+    message["To"] = to
+    message["Subject"] = subject
+    message.set_content(text)
+    with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=10) as smtp:
+        smtp.send_message(message)
+
+
+def send_reset_email(email: str, token: str) -> None:
+    link = f"http://localhost:{PORT}/reset-password?token={token}"
+    text = f"Open this link to choose a new password. It works once, for 30 minutes:\n\n{link}\n\nIf you didn't ask for this, ignore this email."
+    send_email(email, "Reset your password", text)
+```
+
+</Code>
+
+<Code go>
+
+```go
+// app.go: add to the imports
+	"net/mail"
+	"net/smtp"
+```
+
+```go
+// app.go: replace sendResetEmail
+func sendEmail(to, subject, text string) error {
+	from, err := mail.ParseAddress(config.mailFrom)
+	if err != nil {
+		return fmt.Errorf("MAIL_FROM: %w", err)
+	}
+	message := "From: " + from.String() + "\r\nTo: " + to + "\r\nSubject: " + subject +
+		"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n" + text
+	address := net.JoinHostPort(config.smtpHost, config.smtpPort)
+	return smtp.SendMail(address, nil, from.Address, []string{to}, []byte(message))
+}
+
+func sendResetEmail(email, token string) error {
+	link := fmt.Sprintf("http://localhost:%s/reset-password?token=%s", config.port, token)
+	text := "Open this link to choose a new password. It works once, for 30 minutes:\n\n" + link +
+		"\n\nIf you didn't ask for this, ignore this email."
+	return sendEmail(email, "Reset your password", text)
+}
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: add to the imports
+use lettre::message::header::ContentType;
+use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
+```
+
+```rust
+// src/app.rs: replace send_reset_email
+pub async fn send_email(
+    config: &Settings,
+    to: &str,
+    subject: &str,
+    text: String,
+) -> Result<(), String> {
+    let from = config.mail_from.parse();
+    let from = from.map_err(|_| "MAIL_FROM is not an email address")?;
+    let to = to.parse().map_err(|_| "not an email address")?;
+    let email = lettre::Message::builder()
+        .from(from)
+        .to(to)
+        .subject(subject)
+        .header(ContentType::TEXT_PLAIN)
+        .body(text)
+        .map_err(|error| error.to_string())?;
+    // "dangerous" means no TLS: fine for Mailpit on your machine
+    let mailer = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&config.smtp_host)
+        .port(config.smtp_port)
+        .build();
+    match mailer.send(email).await {
+        Ok(_) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub async fn send_reset_email(config: &Settings, email: &str, token: &str) -> Result<(), String> {
+    let port = &config.port;
+    let link = format!("http://localhost:{port}/reset-password?token={token}");
+    let text = format!(
+        "Open this link to choose a new password. It works once, for 30 minutes:\n\n{link}\n\nIf you didn't ask for this, ignore this email."
+    );
+    send_email(config, email, "Reset your password", text).await
+}
+```
+
+</Code>
+
+<Only rust>
+
+```rust
+// src/worker.rs: handle and work now take the config instead of the port
+async fn handle(config: &Settings, job: &QueuedJob) -> Result<(), String> {
+    let value = |key: &str| job.payload.get(key).map_or("", String::as_str);
+    match job.name.as_str() {
+        "send-reset-email" => send_reset_email(config, value("email"), value("token")).await,
+        _ => Err("no handler for this job".to_string()),
+    }
+}
+```
+
+In `work`, change `port: &str` to `config: &Settings` and `handle(port, &job)` to `handle(config, &job)`. In `run_worker`, call `work(&client, config)`.
+
+</Only>
+
+## Check it works
+
+Start the API and the worker (T23) in two terminals. Sign up `demo@example.com` if you haven't, then:
+
+```bash
+curl -X POST http://localhost:3000/password/forgot -H "Content-Type: application/json" -d '{"email":"demo@example.com"}'
+```
+
+```json
+{"message":"If that email has an account, a reset link is on its way."}
+```
+
+with status `202`. The worker prints `Done send-reset-email`. Now read the inbox:
+
+```bash
+curl -s http://localhost:8025/api/v1/messages | grep -o '"Address":"[^"]*"\|"Subject":"[^"]*"'
+```
+
+```
+"Address":"no-reply@example.com"
+"Address":"demo@example.com"
+"Subject":"Reset your password"
+```
+
+In Windows PowerShell, skip the `grep` and open http://localhost:8025 instead. Click the email: its link holds the token, and `POST /password/reset` with it answers `204`.
+
+Ask again for `nobody@example.com`: the same answer, and no new email.
+
+## Going further
+
+- **A real provider.** Brevo, Postmark and others give you an SMTP host, port 587, a user name and a password. Set `SMTP_HOST` and `SMTP_PORT`, and add the user and password to the transport: `auth` in nodemailer, `starttls()` and `login()` in smtplib, `smtp.PlainAuth` in Go, `relay()` and `credentials()` in lettre.
+- **SPF** is a DNS record that lists the servers allowed to send mail for your domain.
+- **DKIM** signs each email with a key whose public half sits in your DNS, so the receiver can check nobody changed it.
+
+## Try it
+
+1. Stop Mailpit and ask for a reset. What does the worker print, and where does the job go after three tries?
+2. Start Mailpit again and move the job from `jobs:failed` back to `jobs`. Does the email arrive?
+3. Add a welcome email after signup. Should the signup request send it, or queue it?
