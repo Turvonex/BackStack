@@ -256,7 +256,13 @@ main();
 # worker.py
 import json
 
+import redis
+
+from config import REDIS_URL
 from main import redis_client, send_reset_email
+
+# BRPOP below waits up to 5 seconds, so this client must never time out first
+queue_client = redis.Redis.from_url(REDIS_URL, decode_responses=True, socket_timeout=None)
 
 HANDLERS = {
     "send-reset-email": lambda payload: send_reset_email(payload["email"], payload["token"]),
@@ -264,7 +270,7 @@ HANDLERS = {
 
 print("Worker waiting for jobs", flush=True)
 while True:
-    item = redis_client.brpop(["jobs"], timeout=5)
+    item = queue_client.brpop(["jobs"], timeout=5)
     if item is None:
         continue
     job = json.loads(item[1])
