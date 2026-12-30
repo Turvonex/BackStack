@@ -14,7 +14,7 @@ quiz:
   - q: "Two copies of the API run the relay. What does for update skip locked do?"
     options: ["It deletes the rows","Each copy locks the rows it picked; the other copy skips them instead of waiting, so no event is picked by both","It makes the select faster"]
     answer: 1
-    why: "Without skip locked, the second copy would wait for the first, then publish the same rows again."
+    why: "Without skip locked, the second copy waits until the first commits, so the copies take turns instead of sharing the work."
   - q: "The relay publishes an event, then crashes before it marks the row sent. What happens?"
     options: ["The event is lost","The row is still unsent, so the next round publishes it again: Redis can get an event twice, never zero times","Postgres marks it sent anyway"]
     answer: 1
