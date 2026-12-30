@@ -171,7 +171,7 @@ describe("findCodePairProblems", () => {
 });
 
 // Section 9, "Production patterns": each lesson is added here as it is written.
-const SECTION_9 = ["40-sessions-vs-tokens", "41-soft-delete-and-audit-logs", "42-http-caching-with-etags", "43-scheduled-jobs", "44-sending-email", "45-taking-payments-with-stripe", "46-multi-tenant-apps"];
+const SECTION_9 = ["40-sessions-vs-tokens", "41-soft-delete-and-audit-logs", "42-http-caching-with-etags", "43-scheduled-jobs", "44-sending-email", "45-taking-payments-with-stripe", "46-multi-tenant-apps", "47-the-outbox-pattern"];
 
 describe("repository content", () => {
   let lessons: Awaited<ReturnType<typeof listTrackLessons>> = [];
