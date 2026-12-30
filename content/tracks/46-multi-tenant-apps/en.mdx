@@ -526,9 +526,9 @@ note = conn.execute("update notes set pinned = true where id = %s and org_id = %
 func findNotesPage(ctx context.Context, orgID int, query url.Values) ([]listedRow, *string, error) {
 params := []any{orgID}
 where := "org_id = $1 and deleted_at is null"
-"select id, body as text, created_at from notes where id = $1 and org_id = $2 and deleted_at is null", id, orgID,
 func findNote(ctx context.Context, orgID, id int) (noteRow, bool, error) {
 key := noteKey(orgID, id)
+"select id, body as text, created_at from notes where id = $1 and org_id = $2 and deleted_at is null", id, orgID,
 
 // list, read, the PATCH check and publish (T24) pass orgID(r) to them
 rows, next, err := findNotesPage(r.Context(), orgID(r), r.URL.Query())
@@ -606,6 +606,7 @@ let _: () = state.cache.clone().del(note_key(org_id, id)).await?;
 where id = $1 and org_id = $2 and deleted_at > now() - interval '30 days'
 .bind(org_id)
 "update notes set pinned = true where id = $1 and org_id = $2 and deleted_at is null returning id",
+.bind(org_id)
 
 // both attachment queries (T22)
 "update notes set attachment_path = $1, attachment_type = $2 where id = $3 and org_id = $4 and deleted_at is null returning id",
@@ -616,9 +617,18 @@ where id = $1 and org_id = $2 and deleted_at > now() - interval '30 days'
 
 </Code>
 
+Your T30 `perf` program seeds notes too, so its insert needs the org. Seed them into the user's personal org:
+
+```sql
+insert into notes (user_id, org_id, body, created_at)
+select u.id, o.id, 'seed note ' || n, now() - n * interval '1 minute'
+from users u join orgs o on o.personal_user_id = u.id, generate_series(1, 100000) n
+where u.email = $1
+```
+
 ### 5. Add a safety net in the database
 
-Add these lines to the end of `019_orgs.sql` and run it again on a fresh database, or run just these lines:
+Create `migrations/020_notes_rls.sql`. It's a new file because 019 has already run:
 
 ```sql
 -- a role that sees only the org named in app.org_id
@@ -632,6 +642,8 @@ do $$ begin
 end $$;
 grant select on notes to notes_reader;
 ```
+
+Run the migrations again, the same way as in step 1.
 
 Row-level security makes Postgres itself drop rows from other orgs for `notes_reader`, even when a query forgets the filter. Your API connects as the table owner, which skips policies, so step 4 still does the work.
 
