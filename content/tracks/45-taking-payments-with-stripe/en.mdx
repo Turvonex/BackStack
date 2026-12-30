@@ -1,0 +1,693 @@
+---
+slug: "45-taking-payments-with-stripe"
+order: 45
+section: 9
+title:
+  en: "Taking payments with Stripe"
+summary: "Sell credits with Stripe Checkout in test mode: create a checkout session, then add the credits in a signed webhook, once, even when Stripe sends the event twice."
+estimatedMinutes: 25
+quiz:
+  - q: "Why are the credits added in the webhook, not when the buyer reaches the success page?"
+    options: ["The success page loads more slowly","The buyer can close the tab before it loads, or open the success URL without paying; the webhook comes from Stripe and is signed","Stripe doesn't allow success pages"]
+    answer: 1
+    why: "The success page is only where the browser goes next. The signed webhook is Stripe telling your server that the money arrived."
+  - q: "Why does the signature check need the raw body?"
+    options: ["Parsing JSON is slow","The signature covers the exact bytes Stripe sent; parsing and writing the JSON again changes them, so the check would fail","The raw body is smaller"]
+    answer: 1
+    why: "That's why the T25 setup keeps the raw bytes next to the parsed JSON."
+  - q: "What is the difference between sk_test_ and sk_live_ keys?"
+    options: ["Test keys are slower","Test keys move no real money and take test cards; live keys charge real cards, so they never go in a lesson or a repo","Live keys don't send webhooks"]
+    answer: 1
+    why: "Test mode is a full copy of Stripe with fake money. Build and check everything there first."
+---
+
+**Goal:** sell 100 credits (T29) for $5 with Stripe Checkout in test mode. `POST /v2/checkout` gives the buyer a payment page, and the `checkout.session.completed` webhook adds the credits once, even if Stripe sends it twice.
+
+## Steps
+
+### 1. Get your test keys
+
+Sign up at dashboard.stripe.com. Test mode needs no card. Copy the test secret key into `.env`:
+
+```bash
+STRIPE_SECRET_KEY=sk_test_PASTE_YOURS
+```
+
+Install the Stripe CLI (docs.stripe.com/stripe-cli), then forward webhooks to your API:
+
+```bash
+stripe login
+stripe listen --forward-to localhost:3000/webhooks/stripe
+```
+
+It prints `Your webhook signing secret is whsec_...`. Put it in `.env` as `STRIPE_WEBHOOK_SECRET`, and keep the terminal open. Keys that start with `sk_live_` move real money: never use them here.
+
+### 2. Install the Stripe library
+
+<Code node>
+
+```bash
+npm i stripe@23.4.0
+```
+
+</Code>
+
+<Code python>
+
+```bash
+pip install stripe==17.2.0
+```
+
+Add `stripe` to `requirements.txt`.
+
+</Code>
+
+<Code go>
+
+```bash
+go get github.com/stripe/stripe-go/v87@v87.3.0
+```
+
+</Code>
+
+<Code rust>
+
+```bash
+cargo add async-stripe@0.41.0 --no-default-features --features runtime-tokio-hyper-rustls,checkout,connect,webhook-events
+```
+
+`webhook-events` needs `connect` to build, even though this lesson doesn't use Connect.
+
+</Code>
+
+### 3. Add the payments table
+
+Create `migrations/018_payments.sql`:
+
+```sql
+create table payments (
+  id serial primary key,
+  user_id integer not null references users(id) on delete cascade,
+  stripe_session_id text not null unique,
+  credits integer not null,
+  created_at timestamptz not null default now()
+);
+```
+
+`stripe_session_id` is unique, so one payment can add credits only once. Run it against both databases, as in T19:
+
+<Only node>
+
+```bash
+npx tsx --env-file=.env migrate.ts
+npx tsx --env-file=.env.test migrate.ts
+```
+
+</Only>
+
+<Only python>
+
+```bash
+python migrate.py
+python migrate.py --env .env.test
+```
+
+</Only>
+
+<Only go>
+
+```bash
+go run ./migrate
+go run ./migrate --env .env.test
+```
+
+</Only>
+
+<Only rust>
+
+```bash
+cargo run --bin migrate
+cargo run --bin migrate -- --env .env.test
+```
+
+</Only>
+
+### 4. Read the keys
+
+<Code node>
+
+```ts
+// config.ts: add to the config object
+  stripeSecretKey: process.env.STRIPE_SECRET_KEY ?? "",
+  stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET ?? "",
+```
+
+</Code>
+
+<Code python>
+
+```python
+# config.py
+STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY", "")
+STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
+```
+
+</Code>
+
+<Code go>
+
+```go
+// config.go: add to the settings struct
+	stripeSecretKey    string
+	stripeHookSecret   string
+```
+
+```go
+// config.go: add these to the settings{...} that loadConfig returns
+stripeSecretKey: os.Getenv("STRIPE_SECRET_KEY"), stripeHookSecret: os.Getenv("STRIPE_WEBHOOK_SECRET"),
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/config.rs: add to the Settings struct
+    pub stripe_secret_key: String,
+    pub stripe_webhook_secret: String,
+```
+
+```rust
+// src/config.rs: add these to the Settings { ... } that load_config returns
+        stripe_secret_key: std::env::var("STRIPE_SECRET_KEY").unwrap_or_default(),
+        stripe_webhook_secret: std::env::var("STRIPE_WEBHOOK_SECRET").unwrap_or_default(),
+```
+
+</Code>
+
+Both stay empty until you set them. Until then, the routes below answer `503`.
+
+### 5. Create a checkout session
+
+`client_reference_id` carries the user id through Stripe and back in the webhook. The price is inline (`price_data`), so you don't need to create a product first.
+
+<Code node>
+
+```ts
+// app.ts: add to the imports
+import Stripe from "stripe";
+```
+
+```ts
+// app.ts: below the payments webhook
+const stripe = config.stripeSecretKey ? new Stripe(config.stripeSecretKey) : null;
+const CREDITS_PER_PURCHASE = 100;
+
+app.post("/v2/checkout", requireLogin, async (req, res) => {
+  if (!stripe) {
+    throw new HttpError(503, "Payments are not configured");
+  }
+  const userId: number = res.locals.userId;
+  const key = req.get("Idempotency-Key");
+  const session = await stripe.checkout.sessions.create(
+    {
+      mode: "payment",
+      line_items: [
+        {
+          price_data: { currency: "usd", unit_amount: 500, product_data: { name: `${CREDITS_PER_PURCHASE} credits` } },
+          quantity: 1,
+        },
+      ],
+      client_reference_id: String(userId),
+      success_url: "https://example.com/paid",
+      cancel_url: "https://example.com/cancelled",
+    },
+    // the same key gives back the same session for 24 hours
+    key ? { idempotencyKey: `${userId}-${key}` } : {},
+  );
+  res.json({ url: session.url });
+});
+```
+
+</Code>
+
+<Code python>
+
+```python
+# main.py: add this import, and the two new names to the config import
+import stripe
+
+from config import DATABASE_URL, JWT_SECRET, MAIL_FROM, PORT, REDIS_URL, SMTP_HOST, SMTP_PORT, STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, WEBHOOK_SECRET
+```
+
+```python
+# main.py: below the payments webhook
+stripe_client = stripe.StripeClient(STRIPE_SECRET_KEY) if STRIPE_SECRET_KEY else None
+CREDITS_PER_PURCHASE = 100
+
+
+@app.post("/v2/checkout")
+def checkout(user_id: Annotated[int, Depends(current_user_id)], idempotency_key: Annotated[str | None, Header()] = None):
+    if stripe_client is None:
+        raise HTTPException(status_code=503, detail="Payments are not configured")
+    # the same key gives back the same session for 24 hours
+    options = {"idempotency_key": f"{user_id}-{idempotency_key}"} if idempotency_key else {}
+    session = stripe_client.v1.checkout.sessions.create(
+        params={
+            "mode": "payment",
+            "line_items": [
+                {
+                    "price_data": {"currency": "usd", "unit_amount": 500, "product_data": {"name": f"{CREDITS_PER_PURCHASE} credits"}},
+                    "quantity": 1,
+                }
+            ],
+            "client_reference_id": str(user_id),
+            "success_url": "https://example.com/paid",
+            "cancel_url": "https://example.com/cancelled",
+        },
+        options=options,
+    )
+    return {"url": session.url}
+```
+
+</Code>
+
+<Code go>
+
+```go
+// app.go: add to the imports
+	"github.com/stripe/stripe-go/v87"
+	"github.com/stripe/stripe-go/v87/webhook"
+```
+
+```go
+// app.go: below the payments webhook
+const creditsPerPurchase = 100
+
+func newStripe() *stripe.Client {
+	return stripe.NewClient(config.stripeSecretKey)
+}
+
+type checkoutAnswer struct {
+	URL string `json:"url"`
+}
+
+func createCheckout(w http.ResponseWriter, r *http.Request) error {
+	if config.stripeSecretKey == "" {
+		return httpError{http.StatusServiceUnavailable, "Payments are not configured"}
+	}
+	owner := userID(r)
+	params := &stripe.CheckoutSessionCreateParams{
+		Mode: stripe.String("payment"),
+		LineItems: []*stripe.CheckoutSessionCreateLineItemParams{{
+			PriceData: &stripe.CheckoutSessionCreateLineItemPriceDataParams{
+				Currency:   stripe.String("usd"),
+				UnitAmount: stripe.Int64(500),
+				ProductData: &stripe.CheckoutSessionCreateLineItemPriceDataProductDataParams{
+					Name: stripe.String(fmt.Sprintf("%d credits", creditsPerPurchase)),
+				},
+			},
+			Quantity: stripe.Int64(1),
+		}},
+		ClientReferenceID: stripe.String(strconv.Itoa(owner)),
+		SuccessURL:        stripe.String("https://example.com/paid"),
+		CancelURL:         stripe.String("https://example.com/cancelled"),
+	}
+	// the same key gives back the same session for 24 hours
+	if key := r.Header.Get("Idempotency-Key"); key != "" {
+		params.SetIdempotencyKey(fmt.Sprintf("%d-%s", owner, key))
+	}
+	session, err := newStripe().V1CheckoutSessions.Create(r.Context(), params)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, checkoutAnswer{session.URL})
+	return nil
+}
+```
+
+```go
+// app.go: in the routes, next to the payments webhook
+	mux.Handle("POST /v2/checkout", requireLogin(route(createCheckout)))
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: add to the imports
+use stripe::{
+    CheckoutSession, CheckoutSessionMode, CheckoutSessionPaymentStatus, CreateCheckoutSession,
+    CreateCheckoutSessionLineItems, CreateCheckoutSessionLineItemsPriceData,
+    CreateCheckoutSessionLineItemsPriceDataProductData, Currency, EventObject, EventType,
+    RequestStrategy, Webhook,
+};
+```
+
+```rust
+// src/app.rs: below the payments webhook
+const CREDITS_PER_PURCHASE: i32 = 100;
+
+#[derive(Serialize)]
+struct CheckoutAnswer {
+    url: String,
+}
+
+async fn create_checkout(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    headers: HeaderMap,
+) -> Result<Json<CheckoutAnswer>, AppError> {
+    let key = &state.config.stripe_secret_key;
+    if key.is_empty() {
+        let message = "Payments are not configured";
+        return Err(AppError::new(StatusCode::SERVICE_UNAVAILABLE, message));
+    }
+    let mut client = stripe::Client::new(key);
+    // the same key gives back the same session for 24 hours
+    if let Some(given) = headers.get("Idempotency-Key").and_then(|v| v.to_str().ok()) {
+        let strategy = RequestStrategy::Idempotent(format!("{user_id}-{given}"));
+        client = client.with_strategy(strategy);
+    }
+    let reference = user_id.to_string();
+    let mut params = CreateCheckoutSession::new();
+    params.mode = Some(CheckoutSessionMode::Payment);
+    params.client_reference_id = Some(&reference);
+    params.success_url = Some("https://example.com/paid");
+    params.cancel_url = Some("https://example.com/cancelled");
+    params.line_items = Some(vec![CreateCheckoutSessionLineItems {
+        price_data: Some(CreateCheckoutSessionLineItemsPriceData {
+            currency: Currency::USD,
+            unit_amount: Some(500),
+            product_data: Some(CreateCheckoutSessionLineItemsPriceDataProductData {
+                name: format!("{CREDITS_PER_PURCHASE} credits"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        quantity: Some(1),
+        ..Default::default()
+    }]);
+    let session = CheckoutSession::create(&client, params).await?;
+    let url = session.url.unwrap_or_default();
+    Ok(Json(CheckoutAnswer { url }))
+}
+```
+
+```rust
+// src/app.rs: in new_app, above Router::new()
+    let checkout = post(create_checkout)
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_login));
+```
+
+```rust
+// src/app.rs: in new_app, next to the payments webhook
+        .route("/v2/checkout", checkout)
+```
+
+</Code>
+
+### 6. Add the credits in the webhook
+
+The library checks `Stripe-Signature` against the raw body and rejects a signature older than 5 minutes. Credits go only to a paid session. The T25 `processed_events` row, the payment and the credits are written in one transaction, so a crash can't record the event without the credits.
+
+<Code node>
+
+```ts
+// app.ts: below /v2/checkout
+app.post("/webhooks/stripe", async (req, res) => {
+  if (!stripe || !config.stripeWebhookSecret) {
+    throw new HttpError(503, "Payments are not configured");
+  }
+  let event: Stripe.Event;
+  try {
+    const body = (req as RawRequest).rawBody ?? Buffer.alloc(0);
+    event = stripe.webhooks.constructEvent(body, req.get("Stripe-Signature") ?? "", config.stripeWebhookSecret);
+  } catch {
+    throw new HttpError(400, "Invalid signature");
+  }
+  let creditsAdded = 0;
+  if (event.type === "checkout.session.completed" && event.data.object.payment_status === "paid") {
+    const session = event.data.object;
+    const userId = Number(session.client_reference_id);
+    if (Number.isSafeInteger(userId) && userId > 0) {
+      creditsAdded = await inTransaction(async (client) => {
+        const fresh = await client.query(
+          "insert into processed_events (id, type) values ($1, $2) on conflict (id) do nothing returning id",
+          [event.id, event.type],
+        );
+        if (fresh.rows.length === 0) return 0;
+        const paid = await client.query(
+          `insert into payments (user_id, stripe_session_id, credits)
+           select id, $2, $3 from users where id = $1
+           on conflict (stripe_session_id) do nothing returning id`,
+          [userId, session.id, CREDITS_PER_PURCHASE],
+        );
+        if (paid.rows.length === 0) return 0;
+        await client.query("update users set credits = credits + $2 where id = $1", [userId, CREDITS_PER_PURCHASE]);
+        return CREDITS_PER_PURCHASE;
+      });
+    }
+  }
+  res.json({ received: true, creditsAdded });
+});
+```
+
+</Code>
+
+<Code python>
+
+```python
+# main.py: below /v2/checkout
+@app.post("/webhooks/stripe")
+def stripe_webhook(body: Annotated[bytes, Depends(raw_body)], stripe_signature: Annotated[str | None, Header()] = None):
+    if stripe_client is None or not STRIPE_WEBHOOK_SECRET:
+        raise HTTPException(status_code=503, detail="Payments are not configured")
+    try:
+        event = stripe.Webhook.construct_event(body, stripe_signature or "", STRIPE_WEBHOOK_SECRET)
+    except (ValueError, stripe.SignatureVerificationError):
+        raise HTTPException(status_code=400, detail="Invalid signature")
+    credits_added = 0
+    session = event.data.object
+    if event.type == "checkout.session.completed" and session.payment_status == "paid":
+        reference = session.client_reference_id or ""
+        if reference.isdecimal():
+            with connect() as conn:
+                fresh = conn.execute(
+                    "insert into processed_events (id, type) values (%s, %s) on conflict (id) do nothing returning id",
+                    (event.id, event.type),
+                ).fetchone()
+                paid = None
+                if fresh:
+                    paid = conn.execute(
+                        "insert into payments (user_id, stripe_session_id, credits) "
+                        "select id, %s, %s from users where id = %s "
+                        "on conflict (stripe_session_id) do nothing returning id",
+                        (session.id, CREDITS_PER_PURCHASE, int(reference)),
+                    ).fetchone()
+                if paid:
+                    conn.execute("update users set credits = credits + %s where id = %s", (CREDITS_PER_PURCHASE, int(reference)))
+                    credits_added = CREDITS_PER_PURCHASE
+    return {"received": True, "creditsAdded": credits_added}
+```
+
+</Code>
+
+<Code go>
+
+```go
+// app.go: below createCheckout
+type stripeAnswer struct {
+	Received     bool `json:"received"`
+	CreditsAdded int  `json:"creditsAdded"`
+}
+
+func stripeWebhook(w http.ResponseWriter, r *http.Request) error {
+	if config.stripeSecretKey == "" || config.stripeHookSecret == "" {
+		return httpError{http.StatusServiceUnavailable, "Payments are not configured"}
+	}
+	body, err := rawBody(r)
+	if err != nil {
+		return err
+	}
+	// this handler reads only fields that every API version has
+	options := webhook.ConstructEventOptions{IgnoreAPIVersionMismatch: true}
+	signature := r.Header.Get("Stripe-Signature")
+	event, err := webhook.ConstructEventWithOptions(body, signature, config.stripeHookSecret, options)
+	if err != nil {
+		return httpError{http.StatusBadRequest, "Invalid signature"}
+	}
+	added := 0
+	var session stripe.CheckoutSession
+	if event.Type == "checkout.session.completed" && json.Unmarshal(event.Data.Raw, &session) == nil &&
+		session.PaymentStatus == stripe.CheckoutSessionPaymentStatusPaid {
+		if owner, err := strconv.Atoi(session.ClientReferenceID); err == nil {
+			added, err = addCredits(r.Context(), event.ID, string(event.Type), owner, session.ID)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, stripeAnswer{true, added})
+	return nil
+}
+
+func addCredits(ctx context.Context, eventID, eventType string, owner int, sessionID string) (int, error) {
+	added := 0
+	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		done, err := tx.Exec(ctx,
+			"insert into processed_events (id, type) values ($1, $2) on conflict (id) do nothing", eventID, eventType)
+		if err != nil || done.RowsAffected() == 0 {
+			return err
+		}
+		done, err = tx.Exec(ctx, `insert into payments (user_id, stripe_session_id, credits)
+			select id, $2, $3 from users where id = $1
+			on conflict (stripe_session_id) do nothing`, owner, sessionID, creditsPerPurchase)
+		if err != nil || done.RowsAffected() == 0 {
+			return err
+		}
+		added = creditsPerPurchase
+		_, err = tx.Exec(ctx, "update users set credits = credits + $2 where id = $1", owner, creditsPerPurchase)
+		return err
+	})
+	return added, err
+}
+```
+
+```go
+// app.go: in the routes, next to the payments webhook
+	mux.Handle("POST /webhooks/stripe", route(stripeWebhook))
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: below create_checkout
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StripeAnswer {
+    received: bool,
+    credits_added: i32,
+}
+
+async fn stripe_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<StripeAnswer>, AppError> {
+    let secret = &state.config.stripe_webhook_secret;
+    if state.config.stripe_secret_key.is_empty() || secret.is_empty() {
+        let message = "Payments are not configured";
+        return Err(AppError::new(StatusCode::SERVICE_UNAVAILABLE, message));
+    }
+    let invalid = || bad_request("Invalid signature");
+    let payload = std::str::from_utf8(&body).map_err(|_| invalid())?;
+    let header = headers.get("Stripe-Signature");
+    let signature = header.and_then(|v| v.to_str().ok()).unwrap_or("");
+    let event = Webhook::construct_event(payload, signature, secret).map_err(|_| invalid())?;
+    let mut credits_added = 0;
+    if let (EventType::CheckoutSessionCompleted, EventObject::CheckoutSession(session)) =
+        (&event.type_, &event.data.object)
+    {
+        let owner = session.client_reference_id.as_deref();
+        let owner = owner.and_then(|id| id.parse::<i32>().ok());
+        if let (Some(owner), CheckoutSessionPaymentStatus::Paid) = (owner, session.payment_status) {
+            let ids = (event.id.as_str(), session.id.as_str());
+            credits_added = add_credits(&state.pool, ids, owner).await?;
+        }
+    }
+    Ok(Json(StripeAnswer {
+        received: true,
+        credits_added,
+    }))
+}
+
+async fn add_credits(
+    pool: &PgPool,
+    (event_id, session_id): (&str, &str),
+    owner: i32,
+) -> Result<i32, AppError> {
+    let mut tx = pool.begin().await?;
+    let fresh = sqlx::query(
+        "insert into processed_events (id, type) values ($1, 'checkout.session.completed') on conflict (id) do nothing",
+    )
+    .bind(event_id)
+    .execute(&mut *tx)
+    .await?;
+    let mut added = 0;
+    if fresh.rows_affected() == 1 {
+        let paid = sqlx::query(
+            "insert into payments (user_id, stripe_session_id, credits)
+             select id, $2, $3 from users where id = $1
+             on conflict (stripe_session_id) do nothing",
+        )
+        .bind(owner)
+        .bind(session_id)
+        .bind(CREDITS_PER_PURCHASE)
+        .execute(&mut *tx)
+        .await?;
+        if paid.rows_affected() == 1 {
+            sqlx::query("update users set credits = credits + $2 where id = $1")
+                .bind(owner)
+                .bind(CREDITS_PER_PURCHASE)
+                .execute(&mut *tx)
+                .await?;
+            added = CREDITS_PER_PURCHASE;
+        }
+    }
+    tx.commit().await?;
+    Ok(added)
+}
+```
+
+```rust
+// src/app.rs: in new_app, next to the payments webhook
+        .route("/webhooks/stripe", post(stripe_webhook))
+```
+
+</Code>
+
+## Check it works
+
+Restart the API so it reads the new `.env`. Log in as `demo@example.com`, then:
+
+```bash
+curl -X POST http://localhost:3000/v2/checkout -H "Authorization: Bearer PASTE_TOKEN_HERE" -H "Idempotency-Key: buy-1"
+```
+
+```json
+{"url":"https://checkout.stripe.com/c/pay/cs_test_..."}
+```
+
+Yours is longer. Send it again with the same key, and you get the same URL. Open it and pay with the test card `4242 4242 4242 4242`, any future date and any CVC. The `stripe listen` terminal shows lines like:
+
+```
+--> checkout.session.completed [evt_...]
+<-- [200] POST http://localhost:3000/webhooks/stripe [evt_...]
+```
+
+`select credits from users where email = 'demo@example.com';` is now 100 more. A request that doesn't come from Stripe is turned away:
+
+```bash
+curl -X POST http://localhost:3000/webhooks/stripe -H "Stripe-Signature: t=1,v1=forged" -H "Content-Type: application/json" -d '{"id":"evt_forged","type":"checkout.session.completed"}'
+```
+
+```json
+{"error":"Invalid signature"}
+```
+
+with status `400`.
+
+## Going further
+
+- **Going live.** Switch to `sk_live_` keys, and add a webhook endpoint for your real URL in the dashboard. It has its own signing secret.
+- **Refunds.** Listen for `charge.refunded`, and take the credits back the same way: once, in a transaction.
+
+## Try it
+
+1. Pay with the card `4000 0000 0000 0002`, which is declined. Does a webhook arrive? Do the credits change?
+2. Run `stripe trigger checkout.session.completed`. The webhook answers `200`, but no credits are added. Why?
+3. Sell 250 credits for $10. Which two values change?
