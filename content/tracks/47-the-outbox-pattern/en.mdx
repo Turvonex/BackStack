@@ -16,12 +16,12 @@ quiz:
     answer: 1
     why: "Without skip locked, the second copy would wait for the first, then publish the same rows again."
   - q: "The relay publishes an event, then crashes before it marks the row sent. What happens?"
-    options: ["The event is lost","The row is still unsent, so the next round publishes it again: an event can arrive twice, never zero times","Postgres marks it sent anyway"]
+    options: ["The event is lost","The row is still unsent, so the next round publishes it again: Redis can get an event twice, never zero times","Postgres marks it sent anyway"]
     answer: 1
-    why: "That's at-least-once delivery. Whoever reads the events should handle a repeat, for example by remembering event ids."
+    why: "That's at-least-once publishing. Whoever reads the events should handle a repeat, for example by remembering event ids."
 ---
 
-**Goal:** make T39's `note.created` events survive a Redis outage. `POST /notes` saves the event in an `outbox` table in the same transaction as the note, and a relay in each API copy publishes unsent events every second.
+**Goal:** stop losing T39's `note.created` events when Redis is down. `POST /notes` saves the event in an `outbox` table in the same transaction as the note, and a relay publishes unsent events every second, so an event is never lost before it reaches Redis.
 
 ## Steps
 
@@ -167,7 +167,7 @@ fn event_json(user_id: i32, message: &impl Serialize) -> String {
 
 ### 3. Publish from the outbox
 
-`for update skip locked` locks the rows this copy picked, and other copies skip them. A row is marked sent only after Redis takes it.
+The relay runs inside each API copy, next to the T39 subscriber, so there's no new process to run. `for update skip locked` locks the rows this copy picked, and other copies skip them. A row is marked sent only after Redis takes it.
 
 <Code node>
 
@@ -388,9 +388,10 @@ cargo run --bin wscat -- "ws://localhost:3000/ws?token=PASTE_TOKEN_HERE"
 
 </Only>
 
-In a second terminal, stop Redis and create a note:
+In a second terminal, stop the second copy, so your socket and the relay share one server (see Going further), then stop Redis and create a note:
 
 ```bash
+docker compose stop api2
 docker compose stop redis
 curl -X POST http://localhost:3000/v2/notes -H "Authorization: Bearer PASTE_TOKEN_HERE" -H "Content-Type: application/json" -d '{"text":"saved while Redis was down"}'
 ```
@@ -413,10 +414,11 @@ Within a few seconds the socket shows the note:
 {"type":"note.created","note":{"id":43,"text":"saved while Redis was down","createdAt":"..."}}
 ```
 
-`select count(*) from outbox where sent_at is null;` is `0`.
+`select count(*) from outbox where sent_at is null;` is `0`. Start the second copy again with `docker compose start api2`.
 
 ## Going further
 
+- **Every server must get it.** With two copies, if one is still reconnecting to Redis when the relay publishes, its sockets miss the event: pub/sub only reaches subscribers connected at that moment (T39). When that matters, publish to a Redis Stream instead.
 - **Clean up.** Sent rows pile up. Add a T43 job that runs `delete from outbox where sent_at < now() - interval '7 days'`.
 - **Wake the relay at once.** Instead of polling every second, run `notify outbox` in the transaction and have the relay `listen outbox` (both are Postgres commands), with the poll kept as a backup.
 

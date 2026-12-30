@@ -617,7 +617,7 @@ where id = $1 and org_id = $2 and deleted_at > now() - interval '30 days'
 
 </Code>
 
-Your T30 `perf` program seeds notes too, so its insert needs the org. Seed them into the user's personal org:
+Your T30 `perf` program seeds notes too, so its insert needs the org. Seed them into the user's personal org (in Python, `%s` instead of `$1`):
 
 ```sql
 insert into notes (user_id, org_id, body, created_at)
@@ -641,6 +641,8 @@ do $$ begin
   end if;
 end $$;
 grant select on notes to notes_reader;
+-- lets you switch to it with set role (needed on Neon, where you aren't a superuser)
+grant notes_reader to current_user;
 ```
 
 Run the migrations again, the same way as in step 1.
