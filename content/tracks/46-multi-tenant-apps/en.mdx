@@ -423,47 +423,102 @@ Change `user_id` to the org id wherever a query reads or changes notes. The auth
 <Code node>
 
 ```ts
-// listNotes and findNote take the org id now
+// app.ts: listNotes and findNote take the org id now
 async function listNotes(orgId: number, rawQuery: unknown) {
-const params: unknown[] = [orgId];
-let where = "org_id = $1 and deleted_at is null";
+  // ...
+  const params: unknown[] = [orgId];
+  let where = "org_id = $1 and deleted_at is null";
+  // ...the rest stays the same
+}
+
 async function findNote(orgId: number, id: number): Promise<{ row: NoteRow; hit: boolean }> {
-const key = `note:${orgId}:${id}`;
-"select id, body as text, created_at from notes where id = $1 and org_id = $2 and deleted_at is null",
-[id, orgId],
+  const key = `note:${orgId}:${id}`;
+  // ...
+  const result = await pool.query<NoteRow>(
+    "select id, body as text, created_at from notes where id = $1 and org_id = $2 and deleted_at is null",
+    [id, orgId],
+  );
+  // ...the rest stays the same
+}
+```
 
-// the routes pass res.locals.orgId to them, in GET /, GET /:id, the PATCH check and publish (T24)
-const page = await listNotes(res.locals.orgId, req.query);
-const { row, hit } = await findNote(res.locals.orgId, parseId(req.params.id));
+```ts
+// app.ts: in notesRouter, each route passes res.locals.orgId
+router.get("/", async (req, res) => {
+  const page = await listNotes(res.locals.orgId, req.query);
+  // ...
+});
+
+router.post("/", async (req, res) => {
+  // ...
+  // the org goes into the idempotency hash and into the note
+  const requestHash = createHash("sha256").update(`${res.locals.orgId}:${text}`).digest("hex");
+  // ...
+  const result = await client.query<NoteRow>(
+    "insert into notes (user_id, org_id, body) values ($1, $2, $3) returning id, body as text, created_at",
+    [userId, res.locals.orgId, text],
+  );
+  // ...
+});
+
+router.get("/:id", async (req, res) => {
+  const { row, hit } = await findNote(res.locals.orgId, parseId(req.params.id));
+  // ...
+});
+
+router.patch("/:id", async (req, res) => {
+  // ...
+  const { row } = await findNote(res.locals.orgId, id);
+  // ...
+  const result = await pool.query<NoteRow>(
+    "update notes set body = $1 where id = $2 and org_id = $3 and deleted_at is null returning id, body as text, created_at",
+    [text, id, res.locals.orgId],
+  );
+  // ...
+  await redis.del(`note:${res.locals.orgId}:${id}`);
+  // ...
+});
+
+router.delete("/:id", async (req, res) => {
+  // ...
+  const result = await pool.query(
+    "update notes set deleted_at = now() where id = $1 and org_id = $2 and deleted_at is null returning id",
+    [id, res.locals.orgId],
+  );
+  // ...
+  await redis.del(`note:${res.locals.orgId}:${id}`);
+  // ...
+});
+
+router.post("/:id/restore", async (req, res) => {
+  // ...
+  const result = await pool.query<NoteRow>(
+    `update notes set deleted_at = null
+     where id = $1 and org_id = $2 and deleted_at > now() - interval '30 days'
+     returning id, body as text, created_at`,
+    [id, res.locals.orgId],
+  );
+  // ...
+});
+
+router.post("/:id/pin", async (req, res) => {
+  // ...
+  const note = await client.query("update notes set pinned = true where id = $1 and org_id = $2 and deleted_at is null returning id", [id, res.locals.orgId]);
+  // ...
+});
+```
+
+```ts
+// app.ts: both attachment queries (T22), and the findNote call in publish (T24)
+const updated = await pool.query(
+  "update notes set attachment_path = $1, attachment_type = $2 where id = $3 and org_id = $4 and deleted_at is null returning id",
+  [req.file.path, req.file.mimetype, id, res.locals.orgId],
+);
+const found = await pool.query(
+  "select attachment_path, attachment_type from notes where id = $1 and org_id = $2 and deleted_at is null",
+  [id, res.locals.orgId],
+);
 const { row } = await findNote(res.locals.orgId, id);
-
-// POST /: the org goes into the note and into the idempotency hash
-const requestHash = createHash("sha256").update(`${res.locals.orgId}:${text}`).digest("hex");
-"insert into notes (user_id, org_id, body) values ($1, $2, $3) returning id, body as text, created_at",
-[userId, res.locals.orgId, text],
-
-// PATCH
-"update notes set body = $1 where id = $2 and org_id = $3 and deleted_at is null returning id, body as text, created_at",
-[text, id, res.locals.orgId],
-await redis.del(`note:${res.locals.orgId}:${id}`);
-
-// DELETE
-"update notes set deleted_at = now() where id = $1 and org_id = $2 and deleted_at is null returning id",
-[id, res.locals.orgId],
-await redis.del(`note:${res.locals.orgId}:${id}`);
-
-// restore
-where id = $1 and org_id = $2 and deleted_at > now() - interval '30 days'
-[id, res.locals.orgId],
-
-// pin
-const note = await client.query("update notes set pinned = true where id = $1 and org_id = $2 and deleted_at is null returning id", [id, res.locals.orgId]);
-
-// both attachment queries (T22)
-"update notes set attachment_path = $1, attachment_type = $2 where id = $3 and org_id = $4 and deleted_at is null returning id",
-[req.file.path, req.file.mimetype, id, res.locals.orgId],
-"select attachment_path, attachment_type from notes where id = $1 and org_id = $2 and deleted_at is null",
-[id, res.locals.orgId],
 ```
 
 </Code>
