@@ -37,7 +37,7 @@ Install the Stripe CLI (docs.stripe.com/stripe-cli), then forward webhooks to yo
 
 ```bash
 stripe login
-stripe listen --forward-to localhost:3000/webhooks/stripe
+stripe listen --events checkout.session.completed --forward-to localhost:3000/webhooks/stripe
 ```
 
 It prints `Your webhook signing secret is whsec_...`. Put it in `.env` as `STRIPE_WEBHOOK_SECRET`, and keep the terminal open. Keys that start with `sk_live_` move real money: never use them here.
@@ -341,7 +341,7 @@ use stripe::{
     CheckoutSession, CheckoutSessionMode, CheckoutSessionPaymentStatus, CreateCheckoutSession,
     CreateCheckoutSessionLineItems, CreateCheckoutSessionLineItemsPriceData,
     CreateCheckoutSessionLineItemsPriceDataProductData, Currency, EventObject, EventType,
-    RequestStrategy, Webhook,
+    RequestStrategy, Webhook, WebhookError,
 };
 ```
 
@@ -587,7 +587,21 @@ async fn stripe_webhook(
     let payload = std::str::from_utf8(&body).map_err(|_| invalid())?;
     let header = headers.get("Stripe-Signature");
     let signature = header.and_then(|v| v.to_str().ok()).unwrap_or("");
-    let event = Webhook::construct_event(payload, signature, secret).map_err(|_| invalid())?;
+    let event = match Webhook::construct_event(payload, signature, secret) {
+        Ok(event) => event,
+        // the signature is good, but this crate can't read the event: fine unless it's ours
+        Err(WebhookError::BadParse(error)) => {
+            let event: Value = serde_json::from_str(payload)?;
+            if event["type"] == "checkout.session.completed" {
+                return Err(error.into());
+            }
+            return Ok(Json(StripeAnswer {
+                received: true,
+                credits_added: 0,
+            }));
+        }
+        Err(_) => return Err(invalid()),
+    };
     let mut credits_added = 0;
     if let (EventType::CheckoutSessionCompleted, EventObject::CheckoutSession(session)) =
         (&event.type_, &event.data.object)
