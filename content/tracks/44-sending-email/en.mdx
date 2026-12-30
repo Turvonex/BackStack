@@ -324,7 +324,7 @@ Ask again for `nobody@example.com`: the same answer, and no new email.
 
 ## Going further
 
-- **A real provider.** Brevo, Postmark and others give you an SMTP host, port 587, a user name and a password. Set `SMTP_HOST` and `SMTP_PORT`, and add the user and password to the transport: `auth` in nodemailer, `starttls()` and `login()` in smtplib, `smtp.PlainAuth` in Go, `relay()` and `credentials()` in lettre.
+- **A real provider.** Brevo, Postmark and others give you an SMTP host, port 587, a user name and a password. Set `SMTP_HOST` and `SMTP_PORT`, and add the user and password to the transport: `auth` in nodemailer, `starttls()` and `login()` in smtplib, `smtp.PlainAuth` in Go. In lettre, add the `tokio1-rustls-tls` feature and build the mailer with `starttls_relay(host)` and `credentials()`.
 - **SPF** is a DNS record that lists the servers allowed to send mail for your domain.
 - **DKIM** signs each email with a key whose public half sits in your DNS, so the receiver can check nobody changed it.
 
