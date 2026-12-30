@@ -1,0 +1,761 @@
+---
+slug: "46-multi-tenant-apps"
+order: 46
+section: 9
+title:
+  en: "Multi-tenant apps"
+summary: "Let people share notes in teams: add orgs and memberships, pick the org from a header, and scope every notes query by org, with row-level security as a safety net in the database."
+estimatedMinutes: 25
+quiz:
+  - q: "A user sends X-Org-Id: 7 for an org they don't belong to. What should happen before any notes query runs?"
+    options: ["Nothing, the queries filter by org anyway","The middleware finds no membership row and answers 403","The API creates a membership for them"]
+    answer: 1
+    why: "The header is only a request. The memberships table decides, once per request, before any handler runs."
+  - q: "Why does the note cache key change from note:<userId>:<id> to note:<orgId>:<id>?"
+    options: ["Shorter keys are faster","Notes now belong to an org, so everyone in it must read the same cached copy, and an edit by one member must clear it for all","Redis can't store user ids"]
+    answer: 1
+    why: "Keyed by user, a second member would get their own stale copy after someone else's edit."
+  - q: "What does row-level security add when every query already says org_id = $n?"
+    options: ["It makes queries faster","A second check inside Postgres: a role under a policy sees only its org's rows, even if a query forgets the filter","It replaces the memberships table"]
+    answer: 1
+    why: "It's a safety net. The table owner and superusers skip policies, so the API is only covered if it runs as a role under them (see Going further)."
+---
+
+**Goal:** let people share notes in teams. Each note belongs to an org, every user gets a personal org, and the `X-Org-Id` header picks which org a request works in. Every notes query is scoped by org, so nobody can read or change another org's notes.
+
+## Steps
+
+### 1. Add orgs and memberships
+
+Create `migrations/019_orgs.sql`:
+
+```sql
+create table orgs (
+  id serial primary key,
+  name text not null,
+  -- set only on each user's personal org, used when a request names no org
+  personal_user_id integer unique references users(id) on delete cascade
+);
+
+create table memberships (
+  user_id integer not null references users(id) on delete cascade,
+  org_id integer not null references orgs(id) on delete cascade,
+  role text not null default 'member' check (role in ('owner', 'member')),
+  primary key (user_id, org_id)
+);
+
+-- a personal org for every user who exists now
+insert into orgs (name, personal_user_id) select 'Personal', id from users;
+insert into memberships (user_id, org_id, role) select personal_user_id, id, 'owner' from orgs;
+
+-- and for every user who signs up later
+create function add_personal_org() returns trigger language plpgsql as $$
+declare
+  org integer;
+begin
+  insert into orgs (name, personal_user_id) values ('Personal', new.id) returning id into org;
+  insert into memberships (user_id, org_id, role) values (new.id, org, 'owner');
+  return null;
+end $$;
+create trigger users_personal_org after insert on users for each row execute function add_personal_org();
+
+-- each note moves into its author's personal org
+alter table notes add column org_id integer references orgs(id) on delete cascade;
+update notes set org_id = orgs.id from orgs where orgs.personal_user_id = notes.user_id;
+alter table notes alter column org_id set not null;
+drop index notes_live_idx;
+create index notes_org_live_idx on notes (org_id, created_at, id) where deleted_at is null;
+```
+
+The trigger gives every new user a personal org, so old clients that send no header keep working. Run it against both databases, as in T19:
+
+<Only node>
+
+```bash
+npx tsx --env-file=.env migrate.ts
+npx tsx --env-file=.env.test migrate.ts
+```
+
+</Only>
+
+<Only python>
+
+```bash
+python migrate.py
+python migrate.py --env .env.test
+```
+
+</Only>
+
+<Only go>
+
+```bash
+go run ./migrate
+go run ./migrate --env .env.test
+```
+
+</Only>
+
+<Only rust>
+
+```bash
+cargo run --bin migrate
+cargo run --bin migrate -- --env .env.test
+```
+
+</Only>
+
+### 2. Pick the org on each request
+
+The middleware runs after login. It checks the membership once, so the handlers can trust the org id.
+
+<Code node>
+
+```ts
+// app.ts: above requireLogin
+async function requireOrg(req: Request, res: Response, next: NextFunction) {
+  const header = req.get("X-Org-Id");
+  if (header !== undefined && !/^\d{1,9}$/.test(header)) {
+    throw new HttpError(400, "X-Org-Id must be a number");
+  }
+  // no header means the user's personal org
+  const result = await pool.query<{ org_id: number }>(
+    `select org_id from memberships
+     where user_id = $1 and org_id = coalesce($2, (select id from orgs where personal_user_id = $1))`,
+    [res.locals.userId, header === undefined ? null : Number(header)],
+  );
+  if (result.rows.length === 0) {
+    throw new HttpError(403, "Not a member");
+  }
+  res.locals.orgId = result.rows[0].org_id;
+  next();
+}
+```
+
+```ts
+// app.ts: in notesRouter, right after router.use(requireLogin)
+  router.use(requireOrg);
+```
+
+</Code>
+
+<Code python>
+
+```python
+# main.py: below current_user_id
+def current_org_id(
+    user_id: Annotated[int, Depends(current_user_id)], x_org_id: Annotated[str | None, Header()] = None
+) -> int:
+    if x_org_id is not None and not (x_org_id.isdecimal() and len(x_org_id) <= 9):
+        raise HTTPException(status_code=400, detail="X-Org-Id must be a number")
+    # no header means the user's personal org
+    with connect() as conn:
+        row = conn.execute(
+            "select org_id from memberships "
+            "where user_id = %s and org_id = coalesce(%s, (select id from orgs where personal_user_id = %s))",
+            (user_id, None if x_org_id is None else int(x_org_id), user_id),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=403, detail="Not a member")
+    return row["org_id"]
+```
+
+</Code>
+
+<Code go>
+
+```go
+// app.go: above requireLogin
+const orgIDKey contextKey = "orgID"
+
+var orgDigits = regexp.MustCompile(`^[0-9]{1,9}$`)
+
+// requireOrg goes inside requireLogin, which tells it who is asking.
+func requireOrg(next http.Handler) http.Handler {
+	return route(func(w http.ResponseWriter, r *http.Request) error {
+		var wanted *int
+		if _, found := r.Header["X-Org-Id"]; found {
+			header := r.Header.Get("X-Org-Id")
+			if !orgDigits.MatchString(header) {
+				return httpError{http.StatusBadRequest, "X-Org-Id must be a number"}
+			}
+			id, _ := strconv.Atoi(header)
+			wanted = &id
+		}
+		// no header means the user's personal org
+		var id int
+		err := pool.QueryRow(r.Context(),
+			`select org_id from memberships
+			 where user_id = $1 and org_id = coalesce($2, (select id from orgs where personal_user_id = $1))`,
+			userID(r), wanted,
+		).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return httpError{http.StatusForbidden, "Not a member"}
+		}
+		if err != nil {
+			return err
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), orgIDKey, id)))
+		return nil
+	})
+}
+
+// orgID is the org the request works in. Only use it behind requireOrg.
+func orgID(r *http.Request) int {
+	return r.Context().Value(orgIDKey).(int)
+}
+```
+
+```go
+// app.go: at the end of notesRouter
+	return requireLogin(requireOrg(router))
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: below UserId
+// OrgId is the org a request works in. require_org adds it to the request.
+#[derive(Clone, Copy)]
+struct OrgId(i32);
+```
+
+```rust
+// src/app.rs: below require_login
+// require_org goes inside require_login, which tells it who is asking.
+async fn require_org(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    let wanted: Option<i32> = match request.headers().get("X-Org-Id") {
+        None => None,
+        Some(value) => {
+            let text = value.to_str().unwrap_or("");
+            let digits =
+                !text.is_empty() && text.len() <= 9 && text.bytes().all(|b| b.is_ascii_digit());
+            if !digits {
+                return Err(bad_request("X-Org-Id must be a number"));
+            }
+            text.parse().ok()
+        }
+    };
+    // no header means the user's personal org
+    let org_id: Option<i32> = sqlx::query_scalar(
+        "select org_id from memberships
+         where user_id = $1 and org_id = coalesce($2, (select id from orgs where personal_user_id = $1))",
+    )
+    .bind(user_id)
+    .bind(wanted)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some(org_id) = org_id else {
+        return Err(AppError::new(StatusCode::FORBIDDEN, "Not a member"));
+    };
+    request.extensions_mut().insert(OrgId(org_id));
+    Ok(next.run(request).await)
+}
+```
+
+```rust
+// src/app.rs: in notes_router, right above the require_login route_layer
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_org))
+```
+
+</Code>
+
+### 3. Create an org
+
+The org and the owner's membership are made in one transaction, so there's never an org with no owner.
+
+<Code node>
+
+```ts
+// app.ts: below /webhooks/stripe
+const orgSchema = z.object({ name: z.string().trim().min(1).max(100) });
+
+app.post("/orgs", requireLogin, async (req, res) => {
+  const { name } = orgSchema.parse(req.body);
+  const org = await inTransaction(async (client) => {
+    const made = await client.query<{ id: number; name: string }>(
+      "insert into orgs (name) values ($1) returning id, name",
+      [name],
+    );
+    await client.query("insert into memberships (user_id, org_id, role) values ($1, $2, 'owner')", [
+      res.locals.userId,
+      made.rows[0].id,
+    ]);
+    return made.rows[0];
+  });
+  res.status(201).json(org);
+});
+```
+
+</Code>
+
+<Code python>
+
+```python
+# main.py: below /webhooks/stripe
+class OrgBody(BaseModel):
+    name: Name
+
+
+@app.post("/orgs", status_code=201)
+def create_org(body: OrgBody, user_id: Annotated[int, Depends(current_user_id)]):
+    with connect() as conn:
+        org = conn.execute("insert into orgs (name) values (%s) returning id, name", (body.name,)).fetchone()
+        conn.execute("insert into memberships (user_id, org_id, role) values (%s, %s, 'owner')", (user_id, org["id"]))
+    return org
+```
+
+</Code>
+
+<Code go>
+
+```go
+// app.go: below stripeWebhook
+type orgBody struct {
+	Name string `json:"name"`
+}
+
+type org struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+}
+
+func createOrg(w http.ResponseWriter, r *http.Request) error {
+	var body orgBody
+	if err := readBody(r, &body); err != nil {
+		return err
+	}
+	name := strings.TrimSpace(body.Name)
+	if err := checkLength("name", name, 1, 100); err != nil {
+		return err
+	}
+	var made org
+	err := pgx.BeginFunc(r.Context(), pool, func(tx pgx.Tx) error {
+		err := tx.QueryRow(r.Context(),
+			"insert into orgs (name) values ($1) returning id, name", name,
+		).Scan(&made.ID, &made.Name)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(r.Context(),
+			"insert into memberships (user_id, org_id, role) values ($1, $2, 'owner')", userID(r), made.ID)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusCreated, made)
+	return nil
+}
+```
+
+```go
+// app.go: in the routes, next to /v2/checkout
+	mux.Handle("POST /orgs", requireLogin(route(createOrg)))
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: below stripe_webhook
+// A missing name becomes "", which check_length refuses.
+#[derive(Deserialize)]
+struct NewOrg {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct Org {
+    id: i32,
+    name: String,
+}
+
+async fn create_org(
+    State(state): State<AppState>,
+    Extension(UserId(user_id)): Extension<UserId>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<(StatusCode, Json<Org>), AppError> {
+    let body: NewOrg = read_body(body)?;
+    let name = body.name.trim();
+    check_length("name", name, 1, 100)?;
+    let mut tx = state.pool.begin().await?;
+    let org: Org = sqlx::query_as("insert into orgs (name) values ($1) returning id, name")
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query("insert into memberships (user_id, org_id, role) values ($1, $2, 'owner')")
+        .bind(user_id)
+        .bind(org.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(org)))
+}
+```
+
+```rust
+// src/app.rs: in new_app, above Router::new()
+    let orgs =
+        post(create_org).route_layer(middleware::from_fn_with_state(state.clone(), require_login));
+```
+
+```rust
+// src/app.rs: in new_app, next to /v2/checkout
+        .route("/orgs", orgs)
+```
+
+</Code>
+
+### 4. Scope every notes query by org
+
+Change `user_id` to the org id wherever a query reads or changes notes. The author still goes in `user_id`, and the audit log (T41), credits (T29) and idempotency keys (T31) still use the user. The idempotency hash adds the org, so the same key and text in another org isn't replayed.
+
+<Code node>
+
+```ts
+// app.ts: listNotes and findNote take the org id now
+async function listNotes(orgId: number, rawQuery: unknown) {
+  // ...
+  const params: unknown[] = [orgId];
+  let where = "org_id = $1 and deleted_at is null";
+  // ...the rest stays the same
+}
+
+async function findNote(orgId: number, id: number): Promise<{ row: NoteRow; hit: boolean }> {
+  const key = `note:${orgId}:${id}`;
+  // ...
+  const result = await pool.query<NoteRow>(
+    "select id, body as text, created_at from notes where id = $1 and org_id = $2 and deleted_at is null",
+    [id, orgId],
+  );
+  // ...the rest stays the same
+}
+```
+
+```ts
+// app.ts: in notesRouter, each route passes res.locals.orgId
+router.get("/", async (req, res) => {
+  const page = await listNotes(res.locals.orgId, req.query);
+  // ...
+});
+
+router.post("/", async (req, res) => {
+  // ...
+  // the org goes into the idempotency hash and into the note
+  const requestHash = createHash("sha256").update(`${res.locals.orgId}:${text}`).digest("hex");
+  // ...
+  const result = await client.query<NoteRow>(
+    "insert into notes (user_id, org_id, body) values ($1, $2, $3) returning id, body as text, created_at",
+    [userId, res.locals.orgId, text],
+  );
+  // ...
+});
+
+router.get("/:id", async (req, res) => {
+  const { row, hit } = await findNote(res.locals.orgId, parseId(req.params.id));
+  // ...
+});
+
+router.patch("/:id", async (req, res) => {
+  // ...
+  const { row } = await findNote(res.locals.orgId, id);
+  // ...
+  const result = await pool.query<NoteRow>(
+    "update notes set body = $1 where id = $2 and org_id = $3 and deleted_at is null returning id, body as text, created_at",
+    [text, id, res.locals.orgId],
+  );
+  // ...
+  await redis.del(`note:${res.locals.orgId}:${id}`);
+  // ...
+});
+
+router.delete("/:id", async (req, res) => {
+  // ...
+  const result = await pool.query(
+    "update notes set deleted_at = now() where id = $1 and org_id = $2 and deleted_at is null returning id",
+    [id, res.locals.orgId],
+  );
+  // ...
+  await redis.del(`note:${res.locals.orgId}:${id}`);
+  // ...
+});
+
+router.post("/:id/restore", async (req, res) => {
+  // ...
+  const result = await pool.query<NoteRow>(
+    `update notes set deleted_at = null
+     where id = $1 and org_id = $2 and deleted_at > now() - interval '30 days'
+     returning id, body as text, created_at`,
+    [id, res.locals.orgId],
+  );
+  // ...
+});
+
+router.post("/:id/pin", async (req, res) => {
+  // ...
+  const note = await client.query("update notes set pinned = true where id = $1 and org_id = $2 and deleted_at is null returning id", [id, res.locals.orgId]);
+  // ...
+});
+```
+
+```ts
+// app.ts: both attachment queries (T22), and the findNote call in publish (T24)
+const updated = await pool.query(
+  "update notes set attachment_path = $1, attachment_type = $2 where id = $3 and org_id = $4 and deleted_at is null returning id",
+  [req.file.path, req.file.mimetype, id, res.locals.orgId],
+);
+const found = await pool.query(
+  "select attachment_path, attachment_type from notes where id = $1 and org_id = $2 and deleted_at is null",
+  [id, res.locals.orgId],
+);
+const { row } = await findNote(res.locals.orgId, id);
+```
+
+</Code>
+
+<Code python>
+
+```python
+# find_notes_page and find_note take the org id now
+def find_notes_page(org_id: int, params: dict) -> tuple[list[dict], str | None]:
+args: list = [org_id]
+where = "org_id = %s and deleted_at is null"
+def find_note(org_id: int, note_id: int) -> tuple[dict, bool]:
+key = f"note:{org_id}:{note_id}"
+"select id, body as text, created_at from notes where id = %s and org_id = %s and deleted_at is null",
+(note_id, org_id),
+
+# every notes route below gets this parameter, next to user_id (drop user_id where nothing else uses it)
+org_id: Annotated[int, Depends(current_org_id)],
+
+# list, read, the PATCH check and publish (T24) pass org_id to them
+rows, next_cursor = find_notes_page(org_id, params)
+row, hit = find_note(org_id, note_id)
+row, _hit = find_note(org_id, note_id)
+
+# create: the org goes into the note and into the idempotency hash
+request_hash = hashlib.sha256(f"{org_id}:{body.text}".encode()).hexdigest()
+"insert into notes (user_id, org_id, body) values (%s, %s, %s) returning id, body as text, created_at",
+(user_id, org_id, body.text),
+
+# update
+"update notes set body = %s where id = %s and org_id = %s and deleted_at is null returning id, body as text, created_at",
+(body.text, note_id, org_id),
+redis_client.delete(f"note:{org_id}:{note_id}")
+
+# delete
+"update notes set deleted_at = now() where id = %s and org_id = %s and deleted_at is null returning id",
+(note_id, org_id),
+redis_client.delete(f"note:{org_id}:{note_id}")
+
+# restore
+"where id = %s and org_id = %s and deleted_at > now() - interval '30 days' "
+(note_id, org_id),
+
+# pin
+note = conn.execute("update notes set pinned = true where id = %s and org_id = %s and deleted_at is null returning id", (note_id, org_id)).fetchone()
+
+# both attachment queries (T22)
+"update notes set attachment_path = %s, attachment_type = %s where id = %s and org_id = %s and deleted_at is null returning id",
+(str(path), file.content_type, note_id, org_id),
+"select attachment_path, attachment_type from notes where id = %s and org_id = %s and deleted_at is null",
+(note_id, org_id),
+```
+
+</Code>
+
+<Code go>
+
+```go
+// findNotesPage and findNote take the org id now (the key too)
+func findNotesPage(ctx context.Context, orgID int, query url.Values) ([]listedRow, *string, error) {
+params := []any{orgID}
+where := "org_id = $1 and deleted_at is null"
+func findNote(ctx context.Context, orgID, id int) (noteRow, bool, error) {
+key := noteKey(orgID, id)
+"select id, body as text, created_at from notes where id = $1 and org_id = $2 and deleted_at is null", id, orgID,
+
+// list, read, the PATCH check and publish (T24) pass orgID(r) to them
+rows, next, err := findNotesPage(r.Context(), orgID(r), r.URL.Query())
+row, hit, err := findNote(r.Context(), orgID(r), id)
+row, _, err := findNote(r.Context(), orgID(r), id)
+
+// create: the org goes into the note and into the idempotency hash
+requestHash := hashToken(strconv.Itoa(orgID(r)) + ":" + text)
+"insert into notes (user_id, org_id, body) values ($1, $2, $3) returning id, body as text, created_at",
+owner, orgID(r), text,
+
+// update
+"update notes set body = $1 where id = $2 and org_id = $3 and deleted_at is null returning id, body as text",
+text, id, orgID(r),
+if err := cache.Del(r.Context(), noteKey(orgID(r), id)).Err(); err != nil {
+
+// delete
+"update notes set deleted_at = now() where id = $1 and org_id = $2 and deleted_at is null returning id",
+id, orgID(r),
+if err := cache.Del(r.Context(), noteKey(orgID(r), id)).Err(); err != nil {
+
+// restore
+where id = $1 and org_id = $2 and deleted_at > now() - interval '30 days'
+id, orgID(r),
+
+// pin
+"update notes set pinned = true where id = $1 and org_id = $2 and deleted_at is null returning id", id, orgID(r),
+
+// both attachment queries (T22)
+"update notes set attachment_path = $1, attachment_type = $2 where id = $3 and org_id = $4 and deleted_at is null returning id",
+path, mimeType, id, orgID(r),
+"select attachment_path, attachment_type from notes where id = $1 and org_id = $2 and deleted_at is null", id, orgID(r),
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// find_notes_page, note_key and find_note take the org id now
+org_id: i32,
+query: &HashMap<String, String>,
+from notes where org_id = ",
+sql.push_bind(org_id);
+fn note_key(org_id: i32, id: i32) -> String {
+format!("note:{org_id}:{id}")
+async fn find_note(state: &AppState, org_id: i32, id: i32) -> Result<(NoteRow, bool), AppError> {
+let key = note_key(org_id, id);
+"select id, body as text, created_at from notes where id = $1 and org_id = $2 and deleted_at is null",
+.bind(org_id)
+
+// each notes handler gets this, next to UserId (drop UserId where nothing else uses it)
+Extension(OrgId(org_id)): Extension<OrgId>,
+
+// list, read, the PATCH check and publish (T24) pass org_id to them
+let (rows, next) = find_notes_page(&state.pool, org_id, &query).await?;
+let (row, hit) = find_note(&state, org_id, id).await?;
+let (row, _) = find_note(&state, org_id, id).await?;
+
+// create: the org goes into the note and into the idempotency hash
+let request_hash = hash_token(&format!("{org_id}:{text}"));
+"insert into notes (user_id, org_id, body) values ($1, $2, $3) returning id, body as text, created_at",
+.bind(user_id)
+.bind(org_id)
+.bind(text)
+
+// update, delete, restore and pin: bind org_id for the note, keep user_id for the audit log and credits
+let (row, _) = find_note(&state, org_id, id).await?;
+"update notes set body = $1 where id = $2 and org_id = $3 and deleted_at is null returning id, body as text",
+.bind(org_id)
+let _: () = state.cache.clone().del(note_key(org_id, id)).await?;
+"update notes set deleted_at = now() where id = $1 and org_id = $2 and deleted_at is null returning id",
+.bind(org_id)
+let _: () = state.cache.clone().del(note_key(org_id, id)).await?;
+where id = $1 and org_id = $2 and deleted_at > now() - interval '30 days'
+.bind(org_id)
+"update notes set pinned = true where id = $1 and org_id = $2 and deleted_at is null returning id",
+.bind(org_id)
+
+// both attachment queries (T22)
+"update notes set attachment_path = $1, attachment_type = $2 where id = $3 and org_id = $4 and deleted_at is null returning id",
+.bind(org_id)
+"select attachment_path, attachment_type from notes where id = $1 and org_id = $2 and deleted_at is null",
+.bind(org_id)
+```
+
+</Code>
+
+Your T30 `perf` program seeds notes too, so its insert needs the org. Seed them into the user's personal org (in Python, `%s` instead of `$1`):
+
+```sql
+insert into notes (user_id, org_id, body, created_at)
+select u.id, o.id, 'seed note ' || n, now() - n * interval '1 minute'
+from users u join orgs o on o.personal_user_id = u.id, generate_series(1, 100000) n
+where u.email = $1
+```
+
+### 5. Add a safety net in the database
+
+Create `migrations/020_notes_rls.sql`. It's a new file because 019 has already run:
+
+```sql
+-- a role that sees only the org named in app.org_id
+alter table notes enable row level security;
+create policy notes_in_org on notes
+  using (org_id = nullif(current_setting('app.org_id', true), '')::integer);
+do $$ begin
+  if not exists (select from pg_roles where rolname = 'notes_reader') then
+    create role notes_reader nologin;
+  end if;
+end $$;
+grant select on notes to notes_reader;
+-- lets you switch to it with set role (needed on Neon, where you aren't a superuser)
+grant notes_reader to current_user;
+```
+
+Run the migrations again, the same way as in step 1.
+
+Row-level security makes Postgres itself drop rows from other orgs for `notes_reader`, even when a query forgets the filter. Your API connects as the table owner, which skips policies, so step 4 still does the work.
+
+## Check it works
+
+Restart the API. Log in as `demo@example.com`, then make two orgs:
+
+```bash
+curl -X POST http://localhost:3000/orgs -H "Authorization: Bearer PASTE_TOKEN_HERE" -H "Content-Type: application/json" -d '{"name":"Acme"}'
+curl -X POST http://localhost:3000/orgs -H "Authorization: Bearer PASTE_TOKEN_HERE" -H "Content-Type: application/json" -d '{"name":"Globex"}'
+```
+
+```json
+{"id":2,"name":"Acme"}
+```
+
+Your id is likely bigger, because every user already has a personal org. Save a note in Acme, then try to read it from Globex, using your ids:
+
+```bash
+curl -X POST http://localhost:3000/v2/notes -H "Authorization: Bearer PASTE_TOKEN_HERE" -H "X-Org-Id: ACME_ID" -H "Content-Type: application/json" -d '{"text":"acme plan"}'
+curl -i http://localhost:3000/v2/notes/NOTE_ID -H "Authorization: Bearer PASTE_TOKEN_HERE" -H "X-Org-Id: GLOBEX_ID"
+```
+
+The second answers `404` `{"error":"Note not found"}`. With Acme's id it answers `200`. Now sign up `rafi@example.com` and read the note with Rafi's token and Acme's id:
+
+```json
+{"error":"Not a member"}
+```
+
+with status `403`. Add Rafi to Acme in psql, then read it again:
+
+```sql
+insert into memberships (user_id, org_id) select id, ACME_ID from users where email = 'rafi@example.com';
+```
+
+Now Rafi gets the note, and when Rafi changes it with `PATCH`, demo reads the new text. Check the safety net in psql:
+
+```sql
+begin;
+set local role notes_reader;
+select count(*) from notes;
+select set_config('app.org_id', 'ACME_ID', true);
+select count(*) from notes;
+rollback;
+```
+
+The first count is `0`: with no org set, the policy shows nothing. The second counts only Acme's notes.
+
+## Going further
+
+- **Run the API under RLS.** Give the API a role that isn't the table owner, and in each request's transaction run `set local role` and `select set_config('app.org_id', $1, true)`. Then Postgres enforces the org on every query, not just your code.
+- **Roles inside an org.** `memberships.role` is `owner` or `member`. Let only owners add members or delete the org, the same way `requireRole` works in T15.
+
+## Try it
+
+1. Add `GET /orgs`, which lists the orgs you belong to, with your role in each.
+2. Add `POST /orgs/:id/members` with `{"email": ...}`, for owners only. What should it answer when the email has no account?
+3. Delete Globex in psql. What happens to its notes, and why?

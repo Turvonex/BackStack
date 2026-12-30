@@ -1,0 +1,429 @@
+---
+slug: "47-the-outbox-pattern"
+order: 47
+section: 9
+title:
+  en: "The outbox pattern"
+summary: "Stop losing events when Redis is down: write each event into an outbox table in the same transaction as the change, and let a relay publish it and mark it sent."
+estimatedMinutes: 20
+quiz:
+  - q: "Why save the event in a table in the same transaction, instead of publishing right after the commit?"
+    options: ["Publishing is slow","If Redis is down, or the server stops between the commit and the publish, the event is lost; in the outbox, the note and its event are saved together or not at all","Redis can't publish JSON"]
+    answer: 1
+    why: "T39's notify was fire and forget. The outbox makes the event as durable as the note."
+  - q: "Two copies of the API run the relay. What does for update skip locked do?"
+    options: ["It deletes the rows","Each copy locks the rows it picked; the other copy skips them instead of waiting, so no event is picked by both","It makes the select faster"]
+    answer: 1
+    why: "Without skip locked, the second copy would wait for the first, then publish the same rows again."
+  - q: "The relay publishes an event, then crashes before it marks the row sent. What happens?"
+    options: ["The event is lost","The row is still unsent, so the next round publishes it again: Redis can get an event twice, never zero times","Postgres marks it sent anyway"]
+    answer: 1
+    why: "That's at-least-once publishing. Whoever reads the events should handle a repeat, for example by remembering event ids."
+---
+
+**Goal:** stop losing T39's `note.created` events when Redis is down. `POST /notes` saves the event in an `outbox` table in the same transaction as the note, and a relay publishes unsent events every second, so an event is never lost before it reaches Redis.
+
+## Steps
+
+### 1. Add the outbox table
+
+Create `migrations/021_outbox.sql`:
+
+```sql
+create table outbox (
+  id bigserial primary key,
+  topic text not null,
+  -- json, not jsonb, keeps the text as written, so the event's fields stay in order
+  payload json not null,
+  created_at timestamptz not null default now(),
+  sent_at timestamptz
+);
+
+-- the relay only looks for rows that haven't been sent
+create index outbox_unsent_idx on outbox (id) where sent_at is null;
+```
+
+Run it against both databases, as in T19:
+
+<Only node>
+
+```bash
+npx tsx --env-file=.env migrate.ts
+npx tsx --env-file=.env.test migrate.ts
+```
+
+</Only>
+
+<Only python>
+
+```bash
+python migrate.py
+python migrate.py --env .env.test
+```
+
+</Only>
+
+<Only go>
+
+```bash
+go run ./migrate
+go run ./migrate --env .env.test
+```
+
+</Only>
+
+<Only rust>
+
+```bash
+cargo run --bin migrate
+cargo run --bin migrate -- --env .env.test
+```
+
+</Only>
+
+### 2. Save the event with the note
+
+Remove the `notify(...)` call after the transaction, and the `notify` function. Go and Rust keep a small helper that builds the same JSON. The event is now written in the transaction, so it's saved only if the note is.
+
+<Code node>
+
+```ts
+// app.ts: in POST /notes, inside inTransaction, right after const shown = ...
+        await client.query("insert into outbox (topic, payload) values ($1, $2)", [
+          EVENTS_CHANNEL,
+          JSON.stringify({ userId, message: { type: "note.created", note: shown } }),
+        ]);
+```
+
+</Code>
+
+<Code python>
+
+```python
+# main.py: in create_note, inside "with connect() as conn", right after note = present(row, version)
+                conn.execute(
+                    "insert into outbox (topic, payload) values (%s, %s)",
+                    (EVENTS_CHANNEL, json.dumps({"userId": user_id, "message": {"type": "note.created", "note": note}})),
+                )
+```
+
+</Code>
+
+<Code go>
+
+```go
+// app.go: replace notify with this
+// eventJSON builds the event that notify used to publish.
+func eventJSON(userID int, message noteMessage) (string, error) {
+	data, err := encodeJSON(message)
+	if err == nil {
+		data, err = encodeJSON(noteEvent{userID, data})
+	}
+	return string(data), err
+}
+```
+
+```go
+// app.go: in createNote, inside pgx.BeginFunc, right after shown = present(row, version)
+			event, err := eventJSON(owner, noteMessage{"note.created", shown})
+			if err != nil {
+				return err
+			}
+			_, err = tx.Exec(r.Context(), "insert into outbox (topic, payload) values ($1, $2)", eventsChannel, event)
+			if err != nil {
+				return err
+			}
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: replace notify with this
+// Builds the event that notify used to publish.
+fn event_json(user_id: i32, message: &impl Serialize) -> String {
+    json!({ "userId": user_id, "message": message }).to_string()
+}
+```
+
+```rust
+// src/app.rs: in create_note, right after let shown = ...
+    let event = event_json(
+        user_id,
+        &NoteMessage {
+            kind: "note.created",
+            note: &shown,
+        },
+    );
+    sqlx::query("insert into outbox (topic, payload) values ($1, $2::json)")
+        .bind(EVENTS_CHANNEL)
+        .bind(event)
+        .execute(&mut *tx)
+        .await?;
+```
+
+</Code>
+
+### 3. Publish from the outbox
+
+The relay runs inside each API copy, next to the T39 subscriber, so there's no new process to run. `for update skip locked` locks the rows this copy picked, and other copies skip them. A row is marked sent only after Redis takes it.
+
+<Code node>
+
+```ts
+// app.ts: below deliverLocally
+// Publishes up to 50 unsent events. Every copy of the API runs this; skip locked keeps them apart.
+async function relayOutbox() {
+  await inTransaction(async (client) => {
+    const due = await client.query<{ id: string; topic: string; payload: string }>(
+      "select id, topic, payload::text as payload from outbox where sent_at is null order by id limit 50 for update skip locked",
+    );
+    for (const row of due.rows) {
+      // PUBLISH answers how many servers heard it; 0 means they're still reconnecting
+      if ((await redis.publish(row.topic, row.payload)) === 0) break;
+      await client.query("update outbox set sent_at = now() where id = $1", [row.id]);
+    }
+  });
+}
+
+export async function runOutboxRelay() {
+  while (true) {
+    await relayOutbox().catch((error) => console.error("Outbox relay failed:", error.message));
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+}
+```
+
+```ts
+// server.ts: add runOutboxRelay to the import from ./app, then below attachWebSockets
+runOutboxRelay();
+```
+
+</Code>
+
+<Code python>
+
+```python
+# main.py: below forward_events
+# Publishes up to 50 unsent events. Every copy of the API runs this; skip locked keeps them apart.
+def relay_outbox() -> None:
+    with connect() as conn:
+        due = conn.execute(
+            "select id, topic, payload::text as payload from outbox "
+            "where sent_at is null order by id limit 50 for update skip locked"
+        ).fetchall()
+        for row in due:
+            # PUBLISH answers how many servers heard it; 0 means they're still reconnecting
+            if redis_client.publish(row["topic"], row["payload"]) == 0:
+                break
+            conn.execute("update outbox set sent_at = now() where id = %s", (row["id"],))
+
+
+async def run_outbox_relay() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(relay_outbox)
+        except (psycopg.Error, redis.RedisError) as error:
+            print(f"Outbox relay failed: {error}", flush=True)
+        await asyncio.sleep(1)
+```
+
+```python
+# main.py: in lifespan, start it next to forward_events, and cancel it the same way
+    relay = asyncio.create_task(run_outbox_relay())
+    yield
+    events.cancel()
+    relay.cancel()
+```
+
+</Code>
+
+<Code go>
+
+```go
+// app.go: below forwardEvents
+type outboxRow struct {
+	id      int64
+	topic   string
+	payload string
+}
+
+// relayOutbox publishes up to 50 unsent events. Every copy of the API runs it; skip locked keeps them apart.
+func relayOutbox(ctx context.Context) error {
+	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx,
+			"select id, topic, payload::text from outbox where sent_at is null order by id limit 50 for update skip locked")
+		if err != nil {
+			return err
+		}
+		var due []outboxRow
+		for rows.Next() {
+			var row outboxRow
+			if err := rows.Scan(&row.id, &row.topic, &row.payload); err != nil {
+				return err
+			}
+			due = append(due, row)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, row := range due {
+			heard, err := cache.Publish(ctx, row.topic, row.payload).Result()
+			if err != nil {
+				return err
+			}
+			// PUBLISH answers how many servers heard it; 0 means they're still reconnecting
+			if heard == 0 {
+				break
+			}
+			if _, err := tx.Exec(ctx, "update outbox set sent_at = now() where id = $1", row.id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func runOutboxRelay() {
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := relayOutbox(ctx); err != nil {
+			log.Println("Outbox relay failed:", err)
+		}
+		cancel()
+		time.Sleep(time.Second)
+	}
+}
+```
+
+```go
+// main.go: below go forwardEvents()
+	go runOutboxRelay()
+```
+
+</Code>
+
+<Code rust>
+
+```rust
+// src/app.rs: below forward_events
+type RelayError = Box<dyn std::error::Error + Send + Sync>;
+
+// Publishes up to 50 unsent events. Every copy of the API runs this; skip locked keeps them apart.
+async fn relay_outbox(pool: &PgPool, cache: &ConnectionManager) -> Result<(), RelayError> {
+    let mut tx = pool.begin().await?;
+    let due: Vec<(i64, String, String)> = sqlx::query_as(
+        "select id, topic, payload::text from outbox where sent_at is null order by id limit 50 for update skip locked",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut cache = cache.clone();
+    for (id, topic, payload) in due {
+        let publish = cache.publish::<_, _, i64>(&topic, &payload);
+        let heard = tokio::time::timeout(Duration::from_secs(1), publish).await??;
+        // PUBLISH answers how many servers heard it; 0 means they're still reconnecting
+        if heard == 0 {
+            break;
+        }
+        sqlx::query("update outbox set sent_at = now() where id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn run_outbox_relay(pool: PgPool, cache: ConnectionManager) {
+    loop {
+        if let Err(error) = relay_outbox(&pool, &cache).await {
+            tracing::error!("Outbox relay failed: {error}");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+```
+
+```rust
+// src/main.rs: add run_outbox_relay to the use app::{...} line, then below the forward_events line
+    tokio::spawn(run_outbox_relay(pool.clone(), cache.clone()));
+```
+
+</Code>
+
+## Check it works
+
+Start the T38 setup again: `docker compose up --build -d`. Connect a socket with your token, as in T39:
+
+<Only node>
+
+```bash
+npx wscat -c "ws://localhost:3000/ws?token=PASTE_TOKEN_HERE"
+```
+
+</Only>
+
+<Only python>
+
+```bash
+python -m websockets "ws://localhost:3000/ws?token=PASTE_TOKEN_HERE"
+```
+
+</Only>
+
+<Only go>
+
+```bash
+go run ./wscat "ws://localhost:3000/ws?token=PASTE_TOKEN_HERE"
+```
+
+</Only>
+
+<Only rust>
+
+```bash
+cargo run --bin wscat -- "ws://localhost:3000/ws?token=PASTE_TOKEN_HERE"
+```
+
+</Only>
+
+In a second terminal, stop the second copy, so your socket and the relay share one server (see Going further), then stop Redis and create a note:
+
+```bash
+docker compose stop api2
+docker compose stop redis
+curl -X POST http://localhost:3000/v2/notes -H "Authorization: Bearer PASTE_TOKEN_HERE" -H "Content-Type: application/json" -d '{"text":"saved while Redis was down"}'
+```
+
+It answers `201`, but nothing reaches the socket yet. In psql, the event is waiting:
+
+```sql
+select id, sent_at from outbox order by id desc limit 1;
+```
+
+`sent_at` is empty. Start Redis again:
+
+```bash
+docker compose start redis
+```
+
+Within a few seconds the socket shows the note:
+
+```json
+{"type":"note.created","note":{"id":43,"text":"saved while Redis was down","createdAt":"..."}}
+```
+
+`select count(*) from outbox where sent_at is null;` is `0`. Start the second copy again with `docker compose start api2`.
+
+## Going further
+
+- **Every server must get it.** With two copies, if one is still reconnecting to Redis when the relay publishes, its sockets miss the event: pub/sub only reaches subscribers connected at that moment (T39). When that matters, publish to a Redis Stream instead.
+- **Clean up.** Sent rows pile up. Add a T43 job that runs `delete from outbox where sent_at < now() - interval '7 days'`.
+- **Wake the relay at once.** Instead of polling every second, run `notify outbox` in the transaction and have the relay `listen outbox` (both are Postgres commands), with the poll kept as a backup.
+
+## Try it
+
+1. Stop Redis, create five notes, then start it. In what order do they arrive, and why?
+2. Send a `note.deleted` event through the outbox from the `DELETE` route.
+3. Have the relay add the outbox row's `id` to each event it publishes. How would a client use it to skip an event it already got?
