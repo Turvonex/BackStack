@@ -21,7 +21,7 @@ quiz:
     why: "Test mode is a full copy of Stripe with fake money. Build and check everything there first."
 ---
 
-**Goal:** sell 100 credits (T29) for $5 with Stripe Checkout in test mode. `POST /v2/checkout` gives the buyer a payment page, and the `checkout.session.completed` webhook adds the credits once, even if Stripe sends it twice.
+**Goal:** sell 100 credits (T29) for $5 with Stripe Checkout in test mode. `POST /v2/checkout` gives the buyer a payment page, and the webhook adds the credits once the money arrives, once, even if Stripe sends it twice.
 
 ## Steps
 
@@ -37,7 +37,7 @@ Install the Stripe CLI (docs.stripe.com/stripe-cli), then forward webhooks to yo
 
 ```bash
 stripe login
-stripe listen --events checkout.session.completed --forward-to localhost:3000/webhooks/stripe
+stripe listen --events checkout.session.completed,checkout.session.async_payment_succeeded --forward-to localhost:3000/webhooks/stripe
 ```
 
 It prints `Your webhook signing secret is whsec_...`. Put it in `.env` as `STRIPE_WEBHOOK_SECRET`, and keep the terminal open. Keys that start with `sk_live_` move real money: never use them here.
@@ -410,7 +410,7 @@ async fn create_checkout(
 
 ### 6. Add the credits in the webhook
 
-The library checks `Stripe-Signature` against the raw body and rejects a signature older than 5 minutes. Credits go only to a paid session. The T25 `processed_events` row, the payment and the credits are written in one transaction, so a crash can't record the event without the credits.
+The library checks `Stripe-Signature` against the raw body and rejects a signature older than 5 minutes. Credits go only to a paid session. A card is paid at once, but a bank transfer completes unpaid and sends `checkout.session.async_payment_succeeded` when the money arrives, so both events can add the credits. The unique `stripe_session_id` keeps that to once. The T25 `processed_events` row, the payment and the credits are written in one transaction, so a crash can't record the event without the credits.
 
 <Code node>
 
@@ -428,7 +428,11 @@ app.post("/webhooks/stripe", async (req, res) => {
     throw new HttpError(400, "Invalid signature");
   }
   let creditsAdded = 0;
-  if (event.type === "checkout.session.completed" && event.data.object.payment_status === "paid") {
+  // bank transfers complete unpaid, then send async_payment_succeeded once the money arrives
+  if (
+    (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded") &&
+    event.data.object.payment_status === "paid"
+  ) {
     const session = event.data.object;
     const userId = Number(session.client_reference_id);
     if (Number.isSafeInteger(userId) && userId > 0) {
@@ -470,7 +474,9 @@ def stripe_webhook(body: Annotated[bytes, Depends(raw_body)], stripe_signature: 
         raise HTTPException(status_code=400, detail="Invalid signature")
     credits_added = 0
     session = event.data.object
-    if event.type == "checkout.session.completed" and session.payment_status == "paid":
+    # bank transfers complete unpaid, then send async_payment_succeeded once the money arrives
+    paid_event = event.type in ("checkout.session.completed", "checkout.session.async_payment_succeeded")
+    if paid_event and session.payment_status == "paid":
         reference = session.client_reference_id or ""
         if reference.isdecimal():
             with connect() as conn:
@@ -520,7 +526,9 @@ func stripeWebhook(w http.ResponseWriter, r *http.Request) error {
 	}
 	added := 0
 	var session stripe.CheckoutSession
-	if event.Type == "checkout.session.completed" && json.Unmarshal(event.Data.Raw, &session) == nil &&
+	// bank transfers complete unpaid, then send async_payment_succeeded once the money arrives
+	paidEvent := event.Type == "checkout.session.completed" || event.Type == "checkout.session.async_payment_succeeded"
+	if paidEvent && json.Unmarshal(event.Data.Raw, &session) == nil &&
 		session.PaymentStatus == stripe.CheckoutSessionPaymentStatusPaid {
 		if owner, err := strconv.Atoi(session.ClientReferenceID); err == nil {
 			added, err = addCredits(r.Context(), event.ID, string(event.Type), owner, session.ID)
@@ -592,7 +600,11 @@ async fn stripe_webhook(
         // the signature is good, but this crate can't read the event: fine unless it's ours
         Err(WebhookError::BadParse(error)) => {
             let event: Value = serde_json::from_str(payload)?;
-            if event["type"] == "checkout.session.completed" {
+            let ours = [
+                "checkout.session.completed",
+                "checkout.session.async_payment_succeeded",
+            ];
+            if ours.iter().any(|kind| event["type"] == *kind) {
                 return Err(error.into());
             }
             return Ok(Json(StripeAnswer {
@@ -603,13 +615,17 @@ async fn stripe_webhook(
         Err(_) => return Err(invalid()),
     };
     let mut credits_added = 0;
-    if let (EventType::CheckoutSessionCompleted, EventObject::CheckoutSession(session)) =
-        (&event.type_, &event.data.object)
-    {
+    // bank transfers complete unpaid, then send async_payment_succeeded once the money arrives
+    let paid_event = matches!(
+        event.type_,
+        EventType::CheckoutSessionCompleted | EventType::CheckoutSessionAsyncPaymentSucceeded
+    );
+    if let (true, EventObject::CheckoutSession(session)) = (paid_event, &event.data.object) {
         let owner = session.client_reference_id.as_deref();
         let owner = owner.and_then(|id| id.parse::<i32>().ok());
         if let (Some(owner), CheckoutSessionPaymentStatus::Paid) = (owner, session.payment_status) {
-            let ids = (event.id.as_str(), session.id.as_str());
+            let kind = event.type_.to_string();
+            let ids = (event.id.as_str(), session.id.as_str(), kind.as_str());
             credits_added = add_credits(&state.pool, ids, owner).await?;
         }
     }
@@ -621,14 +637,15 @@ async fn stripe_webhook(
 
 async fn add_credits(
     pool: &PgPool,
-    (event_id, session_id): (&str, &str),
+    (event_id, session_id, kind): (&str, &str, &str),
     owner: i32,
 ) -> Result<i32, AppError> {
     let mut tx = pool.begin().await?;
     let fresh = sqlx::query(
-        "insert into processed_events (id, type) values ($1, 'checkout.session.completed') on conflict (id) do nothing",
+        "insert into processed_events (id, type) values ($1, $2) on conflict (id) do nothing",
     )
     .bind(event_id)
+    .bind(kind)
     .execute(&mut *tx)
     .await?;
     let mut added = 0;
