@@ -34,6 +34,19 @@ export const PACKAGE_JSON = JSON.stringify(
 export type NodeSupport = "ok" | "not-isolated" | "unsupported";
 
 /** Pure: can this page run a WebContainer? A soft navigation lands without the isolation headers. */
+/**
+ * The terminal only shows output (stdin is off), but xterm's hidden textarea still takes focus
+ * and swallows Tab, trapping keyboard users (WCAG 2.1.2). Take it out of the Tab order and let
+ * Tab through.
+ */
+export function lockTerminalFocus(term: {
+  textarea?: { setAttribute(name: string, value: string): void } | undefined;
+  attachCustomKeyEventHandler(handler: (e: { key: string }) => boolean): void;
+}): void {
+  term.textarea?.setAttribute("tabindex", "-1");
+  term.attachCustomKeyEventHandler((e) => e.key !== "Tab");
+}
+
 export function nodeSupport(win: { crossOriginIsolated?: boolean; SharedArrayBuffer?: unknown }): NodeSupport {
   if (win.crossOriginIsolated === false) return "not-isolated";
   if (win.crossOriginIsolated === true && typeof win.SharedArrayBuffer === "function") return "ok";

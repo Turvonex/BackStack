@@ -105,3 +105,27 @@ export function takeHandoff(store: Store): Handoff | null {
   if (typeof value.code !== "string" || value.code.length > MAX_CODE) return null;
   return { tab: value.tab, code: value.code };
 }
+
+const BACKUP = { sql: `${SQL_KEY}_backup`, node: `${NODE_KEY}_backup` } as const;
+
+/** Before lesson code replaces the editor, keep the learner's saved work so it can come back. */
+export function backupSaved(store: Store, which: "sql" | "node"): void {
+  const saved = get(store, which === "sql" ? SQL_KEY : NODE_KEY);
+  if (saved !== null) set(store, BACKUP[which], saved);
+}
+
+/** The backed-up query or server.js, or null. */
+export function readBackup(store: Store, which: "sql" | "node"): string | null {
+  const raw = get(store, BACKUP[which]);
+  if (raw === null || which === "sql") return raw;
+  const value = parse(raw) as { "server.js"?: unknown } | null;
+  return typeof value?.["server.js"] === "string" ? value["server.js"] : null;
+}
+
+export function clearBackup(store: Store, which: "sql" | "node"): void {
+  try {
+    store.removeItem(BACKUP[which]);
+  } catch {
+    // nothing to clear
+  }
+}

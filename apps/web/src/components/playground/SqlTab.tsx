@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/Button";
 import { fieldClass } from "@/components/tryit/Shared";
 import { t, type Lang } from "@/lib/i18n";
 import { isMissingTable, loadSqlSession, type SqlBatch, type SqlSession } from "@/lib/playground/sqlSession";
-import { readSql, saveSql, STARTER_SQL } from "@/lib/playground/storage";
+import { backupSaved, clearBackup, readBackup, readSql, saveSql, STARTER_SQL } from "@/lib/playground/storage";
 import { ResultTables } from "./ResultTables";
 
 const SAVE_DELAY = 400;
@@ -15,6 +15,8 @@ export function SqlTab({ lang, initialCode }: { lang: Lang; initialCode: string 
   const [session, setSession] = useState<SqlSession | null>(null);
   const [failed, setFailed] = useState(false);
   const [batch, setBatch] = useState<SqlBatch | null>(null);
+  // The learner's saved query, kept aside when a lesson's code replaced it.
+  const [backup, setBackup] = useState<string | null>(null);
   // Only the learner's own edits are saved, so opening a lesson's code doesn't overwrite saved work.
   const unsaved = useRef<string | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -31,7 +33,15 @@ export function SqlTab({ lang, initialCode }: { lang: Lang; initialCode: string 
   }, []);
 
   useEffect(() => {
-    if (initialCode !== null) return;
+    if (initialCode !== null) {
+      try {
+        backupSaved(window.localStorage, "sql");
+        setBackup(readBackup(window.localStorage, "sql"));
+      } catch {
+        // Storage blocked: nothing was saved to keep.
+      }
+      return;
+    }
     try {
       setQuery(readSql(window.localStorage));
     } catch {
@@ -112,9 +122,33 @@ export function SqlTab({ lang, initialCode }: { lang: Lang; initialCode: string 
         <Button variant="secondary" size="sm" disabled={!session} onClick={reset}>
           {t(lang, "playground.sql.reset")}
         </Button>
-        <Button variant="quiet" size="sm" onClick={() => edit(STARTER_SQL)}>
+        <Button
+          variant="quiet"
+          size="sm"
+          onClick={() => {
+            if (query !== STARTER_SQL && !window.confirm(t(lang, "playground.starterConfirm"))) return;
+            edit(STARTER_SQL);
+          }}
+        >
           {t(lang, "playground.sql.starter")}
         </Button>
+        {backup !== null ? (
+          <Button
+            variant="quiet"
+            size="sm"
+            onClick={() => {
+              edit(backup);
+              try {
+                clearBackup(window.localStorage, "sql");
+              } catch {
+                // nothing to clear
+              }
+              setBackup(null);
+            }}
+          >
+            {t(lang, "playground.sql.restore")}
+          </Button>
+        ) : null}
         <span className="ml-auto text-xs text-subtle">{t(lang, "playground.saved")}</span>
       </div>
       <div aria-live="polite">

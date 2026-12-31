@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fileTree, formatBody, nodeSupport, onPortEvent, PACKAGE_JSON, SERVER_PORT, stripAnsi } from "./node";
+import { fileTree, formatBody, lockTerminalFocus, nodeSupport, onPortEvent, PACKAGE_JSON, SERVER_PORT, stripAnsi } from "./node";
 
 describe("nodeSupport", () => {
   it("is ok on an isolated page with SharedArrayBuffer", () => {
@@ -78,5 +78,16 @@ describe("NodeTab", () => {
     const { NodeTab } = await import("@/components/playground/NodeTab");
     const html = renderToStaticMarkup(createElement(NodeTab, { lang: "en", initialCode: null }));
     expect(html).toContain("Loading");
+  });
+});
+
+describe("lockTerminalFocus", () => {
+  it("keeps Tab out of the output-only terminal, so keyboard users can leave it", () => {
+    const textarea = { attrs: {} as Record<string, string>, setAttribute(k: string, v: string) { this.attrs[k] = v; } };
+    let handler: ((e: { key: string }) => boolean) | undefined;
+    lockTerminalFocus({ textarea, attachCustomKeyEventHandler: (h) => (handler = h) });
+    expect(textarea.attrs.tabindex).toBe("-1");
+    expect(handler?.({ key: "Tab" })).toBe(false);
+    expect(handler?.({ key: "a" })).toBe(true);
   });
 });

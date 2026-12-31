@@ -443,5 +443,8 @@
   "playground.node.stopped": "Server not listening on port 3000. Check the terminal.",
   "playground.node.notReady": "Node is still starting. Try again in a moment.",
   "playground.node.timeout": "No answer after {seconds} seconds",
-  "playground.sql.noTable": "The sample has users, posts, orders and books. Lesson code may need its own CREATE TABLE first."
+  "playground.sql.noTable": "The sample has users, posts, orders and books. Lesson code may need its own CREATE TABLE first.",
+  "playground.starterConfirm": "Replace your code with the starter? Your current code will be lost.",
+  "playground.sql.restore": "Back to my saved query",
+  "playground.node.restore": "Back to my saved server.js"
 }

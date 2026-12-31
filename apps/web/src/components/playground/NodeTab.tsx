@@ -12,13 +12,13 @@ import {
   nodeSupport,
   peekNodeSession,
   type NodeSession,
+  lockTerminalFocus,
   type NodeStatus,
   type NodeSupport,
 } from "@/lib/playground/node";
 import { METHODS, type RequestResult } from "@/lib/playground/request";
-import { readNodeFiles, saveNodeFiles, STARTER_SERVER } from "@/lib/playground/storage";
+import { backupSaved, clearBackup, readBackup, readNodeFiles, saveNodeFiles, STARTER_SERVER } from "@/lib/playground/storage";
 
-// Literal until en.json has a key for it (listed in the agent report).
 const STOPPED_TEXT = t("en", "playground.node.stopped");
 
 /** xterm colours from the site's tokens, so the terminal follows the light and dark themes. */
@@ -59,6 +59,9 @@ export function NodeTab({ lang, initialCode }: { lang: Lang; initialCode: string
   const [code, setCode] = useState(() => firstCode(initialCode));
   const [status, setStatus] = useState<NodeStatus>({ state: "booting", error: null, ready: false });
   const [saved, setSaved] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  // The learner's saved server.js, kept aside when a lesson's code replaced it.
+  const [backup, setBackup] = useState<string | null>(null);
   const termBox = useRef<HTMLDivElement>(null);
   const sessionRef = useRef<NodeSession | null>(null);
   const codeRef = useRef(code);
@@ -67,6 +70,14 @@ export function NodeTab({ lang, initialCode }: { lang: Lang; initialCode: string
   useEffect(() => {
     setSupport(nodeSupport(window));
   }, []);
+
+  useEffect(() => {
+    if (initialCode === null) return;
+    const store = storage();
+    if (!store) return;
+    backupSaved(store, "node");
+    setBackup(readBackup(store, "node"));
+  }, [initialCode]);
 
   // A handoff that arrives after the first render (Playground reads it on mount) replaces the editor text.
   const lastInitial = useRef(initialCode);
@@ -89,7 +100,14 @@ export function NodeTab({ lang, initialCode }: { lang: Lang; initialCode: string
     const cleanups: (() => void)[] = [];
 
     void (async () => {
-      const [{ Terminal }, { FitAddon }] = await Promise.all([import("@xterm/xterm"), import("@xterm/addon-fit")]);
+      let xterm: [typeof import("@xterm/xterm"), typeof import("@xterm/addon-fit")];
+      try {
+        xterm = await Promise.all([import("@xterm/xterm"), import("@xterm/addon-fit")]);
+      } catch (e) {
+        if (!cancelled) setStatus({ state: "failed", error: e instanceof Error ? e.message : String(e), ready: false });
+        return;
+      }
+      const [{ Terminal }, { FitAddon }] = xterm;
       if (cancelled) return;
       const term: Terminal = new Terminal({
         convertEol: true,
@@ -106,6 +124,7 @@ export function NodeTab({ lang, initialCode }: { lang: Lang; initialCode: string
       const fit = new FitAddon();
       term.loadAddon(fit);
       term.open(box);
+      lockTerminalFocus(term);
       cleanups.push(() => term.dispose());
 
       const refit = () => {
@@ -164,8 +183,13 @@ export function NodeTab({ lang, initialCode }: { lang: Lang; initialCode: string
     if (next !== code) edit(next);
     const store = storage();
     if (store) saveNodeFiles(store, { "server.js": next });
-    await sessionRef.current?.writeServer(next);
-    setSaved(true);
+    try {
+      await sessionRef.current?.writeServer(next);
+      setSaveError(null);
+      setSaved(true);
+    } catch (e) {
+      setSaveError(e instanceof Error ? e.message : String(e));
+    }
   }
 
   if (support === "pending") {
@@ -198,7 +222,9 @@ export function NodeTab({ lang, initialCode }: { lang: Lang; initialCode: string
       {status.state === "failed" ? (
         <Note>
           <p>{t(lang, "playground.node.failed", { error: status.error ?? "" })}</p>
-          <p className="mt-1 text-muted">{t(lang, "playground.node.unsupported")}</p>
+          <Button variant="primary" size="sm" className="mt-3" onClick={() => window.location.reload()}>
+            {t(lang, "playground.node.reload")}
+          </Button>
         </Note>
       ) : (
         <StatusLine lang={lang} status={status} />
@@ -229,11 +255,32 @@ export function NodeTab({ lang, initialCode }: { lang: Lang; initialCode: string
             <Button variant="primary" size="sm" onClick={() => void save()}>
               {t(lang, "playground.node.save")}
             </Button>
-            <Button variant="secondary" size="sm" onClick={() => void save(STARTER_SERVER)}>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                if (code !== STARTER_SERVER && !window.confirm(t(lang, "playground.starterConfirm"))) return;
+                void save(STARTER_SERVER);
+              }}
+            >
               {t(lang, "playground.node.starter")}
             </Button>
+            {backup !== null ? (
+              <Button
+                variant="quiet"
+                size="sm"
+                onClick={() => {
+                  void save(backup);
+                  const store = storage();
+                  if (store) clearBackup(store, "node");
+                  setBackup(null);
+                }}
+              >
+                {t(lang, "playground.node.restore")}
+              </Button>
+            ) : null}
             <span aria-live="polite" className="text-xs text-subtle">
-              {saved ? t(lang, "playground.saved") : ""}
+              {saveError ? <span className="text-err">{saveError}</span> : saved ? t(lang, "playground.saved") : ""}
             </span>
           </div>
         </div>

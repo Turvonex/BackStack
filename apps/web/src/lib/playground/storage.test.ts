@@ -11,6 +11,9 @@ import {
   STARTER_SQL,
   takeHandoff,
   writeHandoff,
+  backupSaved,
+  readBackup,
+  clearBackup,
 } from "./storage";
 
 function memory() {
@@ -72,5 +75,26 @@ describe("lesson handoff", () => {
     store.setItem(HANDOFF_KEY, JSON.stringify({ tab: "node", code: "x".repeat(100_001) }));
     expect(takeHandoff(store)).toBeNull();
     expect(store.map.has(HANDOFF_KEY)).toBe(false);
+  });
+});
+
+describe("backup before lesson code replaces saved work", () => {
+  it("keeps the saved query and server file until cleared", () => {
+    const store = memory();
+    saveSql(store, "select 42");
+    saveNodeFiles(store, { "server.js": "// mine" });
+    backupSaved(store, "sql");
+    backupSaved(store, "node");
+    saveSql(store, "lesson code");
+    expect(readBackup(store, "sql")).toBe("select 42");
+    expect(readBackup(store, "node")).toBe("// mine");
+    clearBackup(store, "sql");
+    expect(readBackup(store, "sql")).toBeNull();
+  });
+
+  it("has nothing to back up when nothing was saved", () => {
+    const store = memory();
+    backupSaved(store, "sql");
+    expect(readBackup(store, "sql")).toBeNull();
   });
 });
