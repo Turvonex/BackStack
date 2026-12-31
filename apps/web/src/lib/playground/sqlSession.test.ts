@@ -49,4 +49,10 @@ describe("SQL session", () => {
     expect(session.exec("   ").results).toEqual([]);
     expect(session.exec("update orders set status = status where 0").results).toEqual([]);
   });
+
+  it("counts only rows a batch really changed", () => {
+    expect(session.exec("update orders set status = 'paid' where id = 6; create table t (x); pragma user_version;").changes).toBe(1);
+    expect(session.exec("create table t2 (x)").changes).toBe(0);
+    session.reset();
+  });
 });

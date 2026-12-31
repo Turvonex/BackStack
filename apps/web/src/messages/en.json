@@ -411,7 +411,7 @@
   "playground.sql.runHint": "Ctrl+Enter",
   "playground.sql.reset": "Reset database",
   "playground.sql.starter": "Starter query",
-  "playground.sql.changed": "{n} rows changed",
+  "playground.sql.changed": "Rows changed: {n}",
   "playground.sql.noRows": "No rows.",
   "playground.sql.done": "Done. Nothing to show.",
   "playground.sql.failed": "The SQL engine could not load. Check your connection and reload.",

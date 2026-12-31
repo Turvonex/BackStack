@@ -17,11 +17,14 @@ export function makeSqlSession(SQL: SqlJsStatic, seed: string): SqlSession {
     return db;
   };
   let db = fresh();
+  // getRowsModified() repeats the last write's count for statements that write nothing (CREATE, PRAGMA),
+  // so a batch's changes are measured as the difference in total_changes().
+  const total = (): number => Number(db.exec("select total_changes()")[0].values[0][0]);
 
   return {
     exec(sql) {
       const results: ResultTable[] = [];
-      let changes = 0;
+      const before = total();
       try {
         for (const stmt of db.iterateStatements(sql)) {
           try {
@@ -29,14 +32,13 @@ export function makeSqlSession(SQL: SqlJsStatic, seed: string): SqlSession {
             const values: unknown[][] = [];
             while (values.length < MAX_ROWS && stmt.step()) values.push(stmt.get());
             if (columns.length > 0) results.push({ columns, values });
-            else changes += db.getRowsModified();
           } finally {
             stmt.free();
           }
         }
-        return { results, error: null, changes };
+        return { results, error: null, changes: total() - before };
       } catch (e) {
-        return { results, error: e instanceof Error ? e.message : String(e), changes };
+        return { results, error: e instanceof Error ? e.message : String(e), changes: total() - before };
       }
     },
     reset() {
