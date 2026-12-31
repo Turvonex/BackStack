@@ -38,6 +38,7 @@ export function Sidebar({ lang, session, progress, lessons, track, trackLessons,
         <NavLink href="/#intro" index={3} icon={<Icon name="intro" />}>{t(lang, "nav.intro")}</NavLink>
         <NavLink href="/guides" index={4} icon={<Icon name="guides" />}>{t(lang, "nav.guides")}</NavLink>
         <NavLink href="/lab" index={5} icon={<Icon name="lab" />}>{t(lang, "nav.lab")}</NavLink>
+        <NavLink href="/playground" index={6} fullLoad icon={<Icon name="playground" />}>{t(lang, "nav.playground")}</NavLink>
       </nav>
       </Highlight>
 

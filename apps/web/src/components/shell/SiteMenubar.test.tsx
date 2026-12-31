@@ -1,3 +1,4 @@
+import { isValidElement, type ReactNode } from "react";
 import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { SiteMenubar, guideGroups, type MenubarGuide } from "./SiteMenubar";
@@ -39,5 +40,21 @@ describe("SiteMenubar", () => {
 
   it("names the bar for screen readers", () => {
     expect(html).toMatch(/role="menubar"[^>]*aria-label="Main"/);
+  });
+});
+
+/** Every element in the tree: closed menus are not in the static HTML, so look at what SiteMenubar returns. */
+function elements(node: ReactNode): { type: unknown; props: Record<string, unknown> }[] {
+  if (Array.isArray(node)) return node.flatMap(elements);
+  if (!isValidElement<{ children?: ReactNode }>(node)) return [];
+  return [node, ...elements(node.props.children)];
+}
+
+describe("SiteMenubar playground item", () => {
+  it("is a plain anchor, not a Next link, so the page loads fully and gets the isolation headers", () => {
+    const all = elements(SiteMenubar({ lang: "en", guides, challenges }));
+    const links = all.filter((e) => e.props.href === "/playground");
+    expect(links).toHaveLength(1);
+    expect(links[0]!.type).toBe("a");
   });
 });

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { buildCsp, CSP_REPORT_PATH, readCspReports, takeReportSlot } from "./csp";
 
+const WEBCONTAINER_CONNECT = ["https://*.webcontainer-api.io", "https://*.stackblitz.com", "https://*.staticblitz.com"];
+
 function directives(policy: string): Map<string, string[]> {
   return new Map(
     policy
@@ -21,12 +23,16 @@ describe("buildCsp", () => {
     expect(prod.get("form-action")).toEqual(["'self'"]);
   });
 
-  it("lets the browser call the API's own address", () => {
-    expect(prod.get("connect-src")).toEqual(["'self'", "https://backstack.onrender.com"]);
+  it("lets the browser call the API's own address and the playground's Node sandbox", () => {
+    expect(prod.get("connect-src")).toEqual(["'self'", "https://backstack.onrender.com", ...WEBCONTAINER_CONNECT]);
+  });
+
+  it("lets the playground frame its Node sandbox", () => {
+    expect(prod.get("frame-src")).toEqual(expect.arrayContaining(["https://*.webcontainer-api.io", "https://stackblitz.com"]));
   });
 
   it("adds nothing for an API reached through this site's own /api path", () => {
-    expect(directives(buildCsp({ dev: false, apiUrl: "" })).get("connect-src")).toEqual(["'self'"]);
+    expect(directives(buildCsp({ dev: false, apiUrl: "" })).get("connect-src")).toEqual(["'self'", ...WEBCONTAINER_CONNECT]);
   });
 
   it("allows the SQL try-it engine (WebAssembly) but not eval in production", () => {
@@ -38,13 +44,13 @@ describe("buildCsp", () => {
   it("allows eval and the reload socket only in development", () => {
     const dev = directives(buildCsp({ dev: true, apiUrl: "http://localhost:4000" }));
     expect(dev.get("script-src")).toContain("'unsafe-eval'");
-    expect(dev.get("connect-src")).toEqual(["'self'", "http://localhost:4000", "ws:"]);
+    expect(dev.get("connect-src")).toEqual(["'self'", "http://localhost:4000", ...WEBCONTAINER_CONNECT, "ws:"]);
   });
 
-  it("allows lesson videos from the embed host only", () => {
-    expect(prod.get("frame-src")).toEqual(["https://www.youtube-nocookie.com"]);
+  it("allows lesson videos from the embed host, plus the playground's sandbox", () => {
+    expect(prod.get("frame-src")).toEqual(["https://www.youtube-nocookie.com", "https://*.webcontainer-api.io", "https://stackblitz.com"]);
     const custom = directives(buildCsp({ dev: false, apiUrl: "", videoBase: "https://player.vimeo.com/video/" }));
-    expect(custom.get("frame-src")).toEqual(["https://player.vimeo.com"]);
+    expect(custom.get("frame-src")).toEqual(["https://player.vimeo.com", "https://*.webcontainer-api.io", "https://stackblitz.com"]);
   });
 
   it("sends reports to this site", () => {
@@ -53,7 +59,7 @@ describe("buildCsp", () => {
   });
 
   it("ignores an API address that is not a URL", () => {
-    expect(directives(buildCsp({ dev: false, apiUrl: "not a url" })).get("connect-src")).toEqual(["'self'"]);
+    expect(directives(buildCsp({ dev: false, apiUrl: "not a url" })).get("connect-src")).toEqual(["'self'", ...WEBCONTAINER_CONNECT]);
   });
 });
 

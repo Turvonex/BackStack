@@ -1,0 +1,100 @@
+import { describe, expect, it } from "vitest";
+import {
+  HANDOFF_KEY,
+  NODE_KEY,
+  readNodeFiles,
+  readSql,
+  saveNodeFiles,
+  saveSql,
+  SQL_KEY,
+  STARTER_SERVER,
+  STARTER_SQL,
+  takeHandoff,
+  writeHandoff,
+  backupSaved,
+  readBackup,
+  clearBackup,
+} from "./storage";
+
+function memory() {
+  const map = new Map<string, string>();
+  return {
+    map,
+    getItem: (k: string) => map.get(k) ?? null,
+    setItem: (k: string, v: string) => void map.set(k, v),
+    removeItem: (k: string) => void map.delete(k),
+  };
+}
+
+describe("saved work", () => {
+  it("uses the keys the plan names", () => {
+    expect([SQL_KEY, NODE_KEY, HANDOFF_KEY]).toEqual(["bs_playground_sql", "bs_playground_node", "bs_playground_handoff"]);
+  });
+
+  it("starts from the starters", () => {
+    const store = memory();
+    expect(readSql(store)).toBe(STARTER_SQL);
+    expect(readNodeFiles(store)).toEqual({ "server.js": STARTER_SERVER });
+  });
+
+  it("gives back what was saved", () => {
+    const store = memory();
+    saveSql(store, "select 1");
+    saveNodeFiles(store, { "server.js": "// mine" });
+    expect(readSql(store)).toBe("select 1");
+    expect(readNodeFiles(store)).toEqual({ "server.js": "// mine" });
+  });
+
+  it("falls back to the starter when the saved value is broken", () => {
+    const store = memory();
+    store.setItem(NODE_KEY, "{not json");
+    expect(readNodeFiles(store)).toEqual({ "server.js": STARTER_SERVER });
+    store.setItem(NODE_KEY, JSON.stringify({ "server.js": 42 }));
+    expect(readNodeFiles(store)).toEqual({ "server.js": STARTER_SERVER });
+  });
+
+  it("survives a storage that throws (private mode)", () => {
+    const broken = { getItem: () => { throw new Error("denied"); }, setItem: () => { throw new Error("denied"); }, removeItem: () => {} };
+    expect(readSql(broken)).toBe(STARTER_SQL);
+    expect(() => saveSql(broken, "x")).not.toThrow();
+  });
+});
+
+describe("lesson handoff", () => {
+  it("is read once", () => {
+    const store = memory();
+    writeHandoff(store, { tab: "sql", code: "select * from users" });
+    expect(takeHandoff(store)).toEqual({ tab: "sql", code: "select * from users" });
+    expect(takeHandoff(store)).toBeNull();
+  });
+
+  it("refuses an unknown tab or very long code", () => {
+    const store = memory();
+    store.setItem(HANDOFF_KEY, JSON.stringify({ tab: "python", code: "x" }));
+    expect(takeHandoff(store)).toBeNull();
+    store.setItem(HANDOFF_KEY, JSON.stringify({ tab: "node", code: "x".repeat(100_001) }));
+    expect(takeHandoff(store)).toBeNull();
+    expect(store.map.has(HANDOFF_KEY)).toBe(false);
+  });
+});
+
+describe("backup before lesson code replaces saved work", () => {
+  it("keeps the saved query and server file until cleared", () => {
+    const store = memory();
+    saveSql(store, "select 42");
+    saveNodeFiles(store, { "server.js": "// mine" });
+    backupSaved(store, "sql");
+    backupSaved(store, "node");
+    saveSql(store, "lesson code");
+    expect(readBackup(store, "sql")).toBe("select 42");
+    expect(readBackup(store, "node")).toBe("// mine");
+    clearBackup(store, "sql");
+    expect(readBackup(store, "sql")).toBeNull();
+  });
+
+  it("has nothing to back up when nothing was saved", () => {
+    const store = memory();
+    backupSaved(store, "sql");
+    expect(readBackup(store, "sql")).toBeNull();
+  });
+});

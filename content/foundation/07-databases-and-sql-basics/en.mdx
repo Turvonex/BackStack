@@ -35,7 +35,7 @@ Here is a `books` table:
 
 **Read** with `SELECT`:
 
-```sql
+```sql playground
 SELECT title, year FROM books WHERE year < 1950 ORDER BY year;
 ```
 
@@ -43,19 +43,19 @@ This returns the titles and years of books before 1950, oldest first. `WHERE` fi
 
 **Create** with `INSERT`:
 
-```sql
+```sql playground
 INSERT INTO books (title, author, year) VALUES ('Devdas', 'Sarat Chandra Chattopadhyay', 1917);
 ```
 
 **Change** with `UPDATE`:
 
-```sql
+```sql playground
 UPDATE books SET year = 1911 WHERE id = 2;
 ```
 
 **Remove** with `DELETE`:
 
-```sql
+```sql playground
 DELETE FROM books WHERE id = 3;
 ```
 
@@ -95,7 +95,7 @@ Never build an SQL command by gluing user text into a string. A user could type 
 
 The request `GET /books/2` becomes one query behind the scenes:
 
-```sql
+```sql playground
 SELECT id, title, author, year FROM books WHERE id = 2;
 ```
 
