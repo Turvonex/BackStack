@@ -38,8 +38,25 @@ alter table notes
 `,
   },
   {
-    id: "003_add_role",
+    id: "demo-base",
     lesson: 9,
+    sql: `-- demo data
+insert into users (email, password_hash, name) values
+  ('rafi@example.com', 'not-a-real-hash', 'Rafi'),
+  ('demo@example.com', 'not-a-real-hash', 'demo'),
+  ('acme_admin@example.com', 'not-a-real-hash', 'acme_admin');
+insert into notes (user_id, text, created_at) values
+  (1, 'Read about database indexes', '2026-01-05 09:00+00'),
+  (1, 'Buy milk and tea', '2026-01-07 18:30+00'),
+  (2, 'Globex demo on Friday', '2026-02-02 11:15+00'),
+  (2, 'Try the search endpoint', '2026-02-20 14:00+00'),
+  (3, 'Acme launch checklist', '2026-03-03 08:45+00'),
+  (3, 'Renew the Acme domain', '2026-03-18 16:20+00');
+`,
+  },
+  {
+    id: "003_add_role",
+    lesson: 15,
     sql: `-- 003_add_role.sql
 
 alter table users
@@ -48,21 +65,10 @@ alter table users
 `,
   },
   {
-    id: "demo-base",
-    lesson: 9,
-    sql: `-- demo data
-insert into users (email, password_hash, name) values
-  ('rafi@example.com', 'not-a-real-hash', 'Rafi'),
-  ('demo@example.com', 'not-a-real-hash', 'demo'),
-  ('acme_admin@example.com', 'not-a-real-hash', 'acme_admin');
+    id: "demo-admin",
+    lesson: 15,
+    sql: `-- demo data: one admin
 update users set role = 'admin' where email = 'acme_admin@example.com';
-insert into notes (user_id, text, created_at) values
-  (1, 'Read about database indexes', '2026-01-05 09:00+00'),
-  (1, 'Buy milk and tea', '2026-01-07 18:30+00'),
-  (2, 'Globex demo on Friday', '2026-02-02 11:15+00'),
-  (2, 'Try the search endpoint', '2026-02-20 14:00+00'),
-  (3, 'Acme launch checklist', '2026-03-03 08:45+00'),
-  (3, 'Renew the Acme domain', '2026-03-18 16:20+00');
 `,
   },
   {

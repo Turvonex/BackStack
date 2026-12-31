@@ -13,6 +13,12 @@ const seeded = async (name: DbName) => {
   return db;
 };
 const rows = async (db: PGlite, sql: string) => (await db.query<unknown[]>(sql, [], { rowMode: "array" })).rows;
+/** The first SQL fence in a lesson that starts with `start`, whatever follows `sql` on the fence line. */
+const fence = (lesson: string, start: string) => {
+  const dir = lesson.startsWith("07") ? "foundation" : "tracks";
+  const text = readFileSync(new URL(`../../../../../content/${dir}/${lesson}/en.mdx`, import.meta.url), "utf8");
+  return new RegExp(`\`\`\`sql[^\\n]*\\r?\\n(${start}[\\s\\S]*?)\`\`\``).exec(text)![1]!;
+};
 const noteColumns = async (db: PGlite) =>
   (await rows(db, "select column_name from information_schema.columns where table_name = 'notes'")).flat();
 
@@ -48,7 +54,7 @@ describe("databases", () => {
   });
 
   it("lists the lessons where the notes database changes", () => {
-    expect(NOTES_LESSONS).toEqual([9, 17, 19, 22, 25, 28, 29, 30, 31, 35, 37, 40, 41, 45, 46, 47]);
+    expect(NOTES_LESSONS).toEqual([9, 15, 17, 19, 22, 25, 28, 29, 30, 31, 35, 37, 40, 41, 45, 46, 47]);
     for (let n = 1; n <= 47; n++) {
       const step = NOTES_LESSONS.filter((l) => l <= n).at(-1);
       expect(seedFor(`notes@${n}`)).toBe(step ? seedFor(`notes@${step}`) : "");
@@ -75,6 +81,20 @@ describe("databases", () => {
     expect(late).not.toContain("text");
   });
 
+  it("adds users.role at lesson 15, with acme_admin as the admin", async () => {
+    const column = "select count(*) from information_schema.columns where table_name = 'users' and column_name = 'role'";
+    expect(await rows(notes14, column)).toEqual([[0]]);
+    const notes15 = await seeded("notes@15");
+    expect(await rows(notes15, "select email from users where role = 'admin'")).toEqual([["acme_admin@example.com"]]);
+  }, TIMEOUT);
+
+  it("runs lesson 15's ALTER TABLE block on notes@14", async () => {
+    const block = fence("15-roles-and-access-control", "-- 003_add_role");
+    const db = await seeded("notes@14");
+    await db.exec(block);
+    expect(await rows(db, "select distinct role from users")).toEqual([["user"]]);
+  }, TIMEOUT);
+
   it("notes@47 has the outbox table and demo notes", async () => {
     expect(await rows(notes47, "select count(*) from outbox")).toEqual([[0]]);
     expect(await rows(notes47, "select count(*), count(body), count(org_id) from notes")).toEqual([[6, 6, 6]]);
@@ -97,8 +117,7 @@ describe("databases", () => {
   });
 
   it("bookshop runs lesson 07's JOIN", async () => {
-    const lesson = readFileSync(new URL("../../../../../content/foundation/07-databases-and-sql-basics/en.mdx", import.meta.url), "utf8");
-    const join = /```sql\r?\n(SELECT orders\.id[\s\S]*?)```/.exec(lesson)![1]!;
+    const join = fence("07-databases-and-sql-basics", "SELECT orders\\.id");
     const found = await rows(bookshop, join);
     expect(found).toHaveLength(3);
     expect(found).toEqual(expect.arrayContaining([[1, "Nusrat", "Gitanjali"], [2, "Arif", "Pather Panchali"], [3, "Tania", "Gitanjali"]]));
