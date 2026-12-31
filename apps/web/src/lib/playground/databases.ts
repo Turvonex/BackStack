@@ -36,10 +36,3 @@ export function seedFor(name: DbName): string {
     .map((m) => m.sql)
     .join("\n");
 }
-
-export function dbLabel(name: DbName): string {
-  if (name === "sample") return "Sample shop";
-  if (name === "bookshop") return "Bookshop (lesson 07)";
-  if (name === "empty") return "Empty";
-  return `Notes app, lesson ${name.slice("notes@".length)}`;
-}

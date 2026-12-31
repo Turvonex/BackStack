@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { dbLabel, NOTES_LESSONS, parseDbName, seedFor, type DbName } from "./databases";
+import { NOTES_LESSONS, parseDbName, seedFor, type DbName } from "./databases";
 
 const TIMEOUT = 120_000;
 const open: PGlite[] = [];
@@ -47,12 +47,6 @@ describe("parseDbName", () => {
 });
 
 describe("databases", () => {
-  it("labels each one", () => {
-    expect((["sample", "bookshop", "empty", "notes@9"] as const).map(dbLabel)).toEqual([
-      "Sample shop", "Bookshop (lesson 07)", "Empty", "Notes app, lesson 9",
-    ]);
-  });
-
   it("lists the lessons where the notes database changes", () => {
     expect(NOTES_LESSONS).toEqual([9, 15, 17, 19, 22, 25, 28, 29, 30, 31, 35, 37, 40, 41, 45, 46, 47]);
     for (let n = 1; n <= 47; n++) {

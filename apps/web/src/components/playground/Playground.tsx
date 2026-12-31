@@ -19,6 +19,7 @@ export function pickInitial(handoff: Handoff | null, initialTab: Tab) {
   return {
     tab: handoff?.tab ?? initialTab,
     sqlCode: handoff?.tab === "sql" ? handoff.code : null,
+    sqlDb: handoff?.tab === "sql" ? (handoff.db ?? null) : null,
     nodeCode: handoff?.tab === "node" ? handoff.code : null,
   };
 }
@@ -65,7 +66,7 @@ export function Playground({ lang, initialTab }: { lang: Lang; initialTab: Tab }
     if (!opened.includes(name)) return null;
     if (name === "local") return <LocalTab lang={lang} />;
     if (!start) return <p className="text-sm text-subtle">{t(lang, "playground.loading")}</p>;
-    return name === "sql" ? <SqlTab lang={lang} initialCode={start.sqlCode} /> : <NodeTab lang={lang} initialCode={start.nodeCode} />;
+    return name === "sql" ? <SqlTab lang={lang} initialCode={start.sqlCode} initialDb={start.sqlDb} /> : <NodeTab lang={lang} initialCode={start.nodeCode} />;
   }
 
   return (

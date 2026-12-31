@@ -17,11 +17,11 @@ const MAX_CODE = 100_000;
 
 export const STARTER_SQL = `-- The sample has three tables: users, posts and orders.
 -- Run with Ctrl+Enter (Cmd+Enter on a Mac). Reset brings the sample back.
-select u.name, count(o.id) as orders, sum(o.total_cents) / 100.0 as spent
+select u.name, count(o.id) as orders, round(sum(o.total_cents) / 100.0, 2) as spent
 from users u
 left join orders o on o.user_id = u.id and o.status = 'paid'
 group by u.id
-order by spent desc;
+order by spent desc nulls last;
 `;
 
 export const STARTER_SERVER = `const express = require("express");
