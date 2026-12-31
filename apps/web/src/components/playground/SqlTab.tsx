@@ -11,7 +11,7 @@ import { backupSaved, clearBackup, readSaved, readSqlBackup, saveQuery, STARTER_
 import { ResultTables } from "./ResultTables";
 
 const SAVE_DELAY = 400;
-const STARTING: SqlState = { ready: false, failed: false, batch: null };
+const STARTING: SqlState = { ready: false, started: false, failed: null, batch: null };
 
 function keep(query: string, db: DbName) {
   try {
@@ -39,7 +39,7 @@ function label(lang: Lang, db: DbName): string {
 export function SqlTab({ lang, initialCode, initialDb }: { lang: Lang; initialCode: string | null; initialDb: DbName | null }) {
   const [query, setQuery] = useState(initialCode ?? STARTER_SQL);
   const [db, setDb] = useState<DbName>(initialDb ?? "sample");
-  const [{ ready, failed, batch }, setState] = useState(STARTING);
+  const [{ ready, started, failed, batch }, setState] = useState(STARTING);
   const controller = useRef<SqlController | null>(null);
   // The learner's saved query and its database, kept aside when a lesson's code replaced it.
   const [backup, setBackup] = useState<{ code: string; db: DbName } | null>(null);
@@ -146,8 +146,7 @@ export function SqlTab({ lang, initialCode, initialDb }: { lang: Lang; initialCo
     keep(text, name);
   }
 
-  // Before the first start the picker waits; after a failed rebuild it stays usable.
-  const starting = !ready && !failed;
+  const starting = !started && !failed;
 
   function onKey(e: KeyboardEvent) {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
@@ -163,7 +162,8 @@ export function SqlTab({ lang, initialCode, initialDb }: { lang: Lang; initialCo
         {t(lang, "playground.sql.database")}
         <select
           value={db}
-          disabled={!ready}
+          // Only until Postgres first starts: a disabled select would drop keyboard focus on every switch.
+          disabled={!started}
           onChange={(e) => choose(e.target.value as DbName)}
           className="ring-focus max-w-full rounded-[10px] border border-border bg-surface-2 px-3 py-1.5 text-[13.5px] text-fg disabled:opacity-60"
         >
@@ -191,7 +191,7 @@ export function SqlTab({ lang, initialCode, initialDb }: { lang: Lang; initialCo
           {t(lang, starting ? "playground.sql.starting" : "playground.sql.run")}
         </Button>
         <span className="text-xs text-subtle">{t(lang, "playground.sql.runHint")}</span>
-        <Button variant="secondary" size="sm" disabled={!ready} onClick={() => void controller.current?.reset()}>
+        <Button variant="secondary" size="sm" disabled={!ready && failed !== "rebuild"} onClick={() => void controller.current?.reset()}>
           {t(lang, "playground.sql.reset")}
         </Button>
         <Button
@@ -226,7 +226,7 @@ export function SqlTab({ lang, initialCode, initialDb }: { lang: Lang; initialCo
       </div>
       <div aria-live="polite">
         {starting ? <p className="sr-only">{t(lang, "playground.sql.starting")}</p> : null}
-        {failed ? <p className="mt-3 text-sm text-err">{t(lang, "playground.sql.failed")}</p> : null}
+        {failed ? <p className="mt-3 text-sm text-err">{t(lang, failed === "load" ? "playground.sql.failed" : "playground.sql.rebuildFailed")}</p> : null}
         {batch?.error ? <code className="mt-3 block whitespace-pre-wrap break-words text-[13px] text-err">{batch.error}</code> : null}
         {isMissingTable(batch?.error ?? null) ? <p className="mt-1.5 text-[12.5px] text-subtle">{t(lang, "playground.sql.noTable")}</p> : null}
         {batch && batch.changes > 0 ? <p className="mt-3 text-sm text-muted">{t(lang, "playground.sql.changed", { n: batch.changes })}</p> : null}

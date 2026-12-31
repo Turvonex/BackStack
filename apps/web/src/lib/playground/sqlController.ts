@@ -3,8 +3,11 @@
 import { seedFor, type DbName } from "./databases";
 import type { PgSession, SqlBatch } from "./pgSession";
 
-/** `ready` is false while Postgres starts or a database is being rebuilt. */
-export type SqlState = { ready: boolean; failed: boolean; batch: SqlBatch | null };
+/**
+ * `ready`: a query can run. `started`: Postgres has loaded, so databases can be switched and rebuilt.
+ * `failed`: Postgres never loaded, or the last rebuild didn't finish.
+ */
+export type SqlState = { ready: boolean; started: boolean; failed: "load" | "rebuild" | null; batch: SqlBatch | null };
 
 export type SqlController = {
   run(sql: string): Promise<void>;
@@ -24,10 +27,9 @@ type Options = {
 
 export function makeSqlController({ open, db, save, onChange }: Options): SqlController {
   let current = db;
-  let state: SqlState = { ready: false, failed: false, batch: null };
+  let state: SqlState = { ready: false, started: false, failed: null, batch: null };
   // Moves on with every rebuild, so whatever an older database still owes is dropped.
   let generation = 0;
-  let started = false;
   let closed = false;
 
   const update = (patch: Partial<SqlState>) => {
@@ -38,23 +40,20 @@ export function makeSqlController({ open, db, save, onChange }: Options): SqlCon
 
   const opening = open(seedFor(db));
   opening.then(
-    () => {
-      started = true;
-      if (generation === 0) update({ ready: true });
-    },
-    () => update({ failed: true }),
+    () => update({ started: true, ready: generation === 0 }),
+    () => update({ failed: "load" }),
   );
 
   async function rebuild() {
     const mine = ++generation;
     const seed = seedFor(current);
-    update({ ready: false, failed: false, batch: null });
+    update({ ready: false, failed: null, batch: null });
     try {
       await (await opening).reset(seed);
       if (mine === generation) update({ ready: true });
     } catch {
-      // A failed rebuild leaves Reset usable; if Postgres never started there is nothing to reset.
-      if (mine === generation) update({ ready: started, failed: true });
+      // Nothing runs on a half-built database; Reset tries again.
+      if (mine === generation) update({ failed: state.started ? "rebuild" : "load" });
     }
   }
 

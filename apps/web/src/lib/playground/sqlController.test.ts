@@ -26,7 +26,7 @@ function setup() {
   const opening = deferred<PgSession>();
   const open = vi.fn((_seed: string) => opening.promise);
   const save = vi.fn();
-  let state: SqlState = { ready: false, failed: false, batch: null };
+  let state: SqlState = { ready: false, started: false, failed: null, batch: null };
   const controller = makeSqlController({ open, db: "bookshop", save, onChange: (s) => (state = s) });
   const ready = async () => {
     opening.resolve(session);
@@ -53,7 +53,7 @@ describe("sqlController", () => {
     await s.ready();
     await s.controller.run("select 1");
     const done = s.controller.switchTo("notes@14", "select 2");
-    expect(s.state()).toEqual({ ready: false, failed: false, batch: null });
+    expect(s.state()).toEqual({ ready: false, started: true, failed: null, batch: null });
     expect(s.save).toHaveBeenCalledWith("select 2", "notes@14");
     await done;
     expect(s.session.reset).toHaveBeenCalledWith(seedFor("notes@14"));
@@ -77,7 +77,7 @@ describe("sqlController", () => {
     await (how === "switch" ? s.controller.switchTo("empty", null) : s.controller.reset());
     slow.resolve(batch(9));
     await running;
-    expect(s.state()).toEqual({ ready: true, failed: false, batch: null });
+    expect(s.state()).toEqual({ ready: true, started: true, failed: null, batch: null });
   });
 
   // Unedited lesson code: saving it, or its database alone, would break the learner's saved pair.
@@ -129,17 +129,35 @@ describe("sqlController", () => {
     const s = setup();
     s.opening.reject(new Error("offline"));
     await flush();
-    expect(s.state()).toEqual({ ready: false, failed: true, batch: null });
+    expect(s.state()).toEqual({ ready: false, started: false, failed: "load", batch: null });
   });
 
-  it("after a failed rebuild Reset can be pressed again", async () => {
+  it("after a failed rebuild nothing runs until a Reset succeeds", async () => {
     const s = setup();
     await s.ready();
-    s.session.reset.mockRejectedValueOnce(new Error("no memory"));
+    s.session.reset.mockRejectedValueOnce(new Error("no memory")).mockRejectedValueOnce(new Error("still none"));
     await s.controller.switchTo("empty", null);
-    expect(s.state()).toEqual({ ready: true, failed: true, batch: null });
+    expect(s.state()).toEqual({ ready: false, started: true, failed: "rebuild", batch: null });
     await s.controller.reset();
-    expect(s.state()).toEqual({ ready: true, failed: false, batch: null });
+    expect(s.state().failed).toBe("rebuild");
+    await s.controller.run("select 1");
+    expect(s.session.exec).not.toHaveBeenCalled();
+    await s.controller.reset();
+    expect(s.state()).toEqual({ ready: true, started: true, failed: null, batch: null });
+  });
+
+  // The picker waits only for the first start; a switch made while loading must not leave it disabled.
+  it("counts as started once Postgres loads, even mid-switch", async () => {
+    const s = setup();
+    const slow = deferred<void>();
+    s.session.reset.mockReturnValueOnce(slow.promise);
+    const switching = s.controller.switchTo("empty", null);
+    expect(s.state().started).toBe(false);
+    await s.ready();
+    expect(s.state()).toEqual({ ready: false, started: true, failed: null, batch: null });
+    slow.resolve();
+    await switching;
+    expect(s.state().ready).toBe(true);
   });
 
   it("closes a session that finishes opening after the tab has gone", async () => {

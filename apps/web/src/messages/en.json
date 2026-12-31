@@ -422,6 +422,7 @@
   "playground.sql.noRows": "No rows.",
   "playground.sql.done": "Done. Nothing to show.",
   "playground.sql.failed": "The SQL engine could not load. Check your connection and reload.",
+  "playground.sql.rebuildFailed": "Could not build this database. Press Reset database to try again.",
   "playground.node.intro": "A small Express server running in your browser. Edit server.js, save, and send it requests.",
   "playground.node.editor": "server.js",
   "playground.node.save": "Save and restart",
