@@ -37,7 +37,11 @@ describe("lesson SQL marked for the playground", () => {
 
   // A typo would silently open the sample database.
   it("names only databases the playground has", () => {
-    expect(blocks.filter((b) => parseDbName(b.db) === null).map(({ file, db }) => ({ file, db }))).toEqual([]);
+    // Every fence, whatever its language or marker: the remark plugin reads db= from any of them.
+    const names = files.flatMap((file) =>
+      [...readFileSync(file, "utf8").matchAll(/^[ \t]*```[^\r\n]*?\sdb=(\S*)/gm)].map((m) => ({ file, db: m[1]! })),
+    );
+    expect(names.filter(({ db }) => parseDbName(db) === null)).toEqual([]);
   });
 
   it("runs each block against its database", async () => {
