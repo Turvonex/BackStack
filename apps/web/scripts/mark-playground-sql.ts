@@ -28,6 +28,7 @@ const SKIP: Record<string, string> = {
 const FORCE: Record<string, DbName> = {
   "guides/authentication#1": "empty",
   "guides/roles#1": "empty",
+  "tracks/08-connecting-to-a-database#1": "empty",
   "tracks/09-designing-your-tables#1": "empty",
 };
 
