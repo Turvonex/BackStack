@@ -11,6 +11,7 @@ import {
   STARTER_SQL,
   takeHandoff,
   writeHandoff,
+  saveQuery,
   backupSaved,
   readBackup,
   clearBackup,
@@ -133,5 +134,19 @@ describe("chosen database", () => {
       expect(readDb(store)).toBe("sample");
     }
     expect(readDb({ ...store, getItem: () => { throw new Error("denied"); } })).toBe("sample");
+  });
+});
+
+describe("saveQuery", () => {
+  it("keeps the database with the query", () => {
+    const data = new Map<string, string>();
+    const store = {
+      getItem: (k: string) => data.get(k) ?? null,
+      setItem: (k: string, v: string) => void data.set(k, v),
+      removeItem: (k: string) => void data.delete(k),
+    };
+    saveQuery(store, "select 1", "notes@14");
+    expect(readSql(store)).toBe("select 1");
+    expect(readDb(store)).toBe("notes@14");
   });
 });

@@ -91,6 +91,12 @@ export function saveDb(store: Store, name: DbName): void {
   set(store, DB_KEY, name);
 }
 
+/** The query is saved with the database it was written for. */
+export function saveQuery(store: Store, text: string, db: DbName): void {
+  saveSql(store, text);
+  saveDb(store, db);
+}
+
 export function readNodeFiles(store: Store): NodeFiles {
   const value = parse(get(store, NODE_KEY)) as { "server.js"?: unknown } | null;
   return typeof value?.["server.js"] === "string" ? { "server.js": value["server.js"] } : { "server.js": STARTER_SERVER };

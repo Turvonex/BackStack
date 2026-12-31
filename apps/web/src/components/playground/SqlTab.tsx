@@ -7,7 +7,7 @@ import { NOTES_LESSONS, type DbName } from "@/lib/playground/databases";
 import { isMissingTable, makePgSession } from "@/lib/playground/pgSession";
 import { loadPglite } from "@/lib/playground/pglite";
 import { makeSqlController, type SqlController, type SqlState } from "@/lib/playground/sqlController";
-import { backupSaved, clearBackup, readBackup, readDb, readSql, saveDb, saveSql, STARTER_SQL } from "@/lib/playground/storage";
+import { backupSaved, clearBackup, readBackup, readDb, readSql, saveDb, saveQuery, STARTER_SQL } from "@/lib/playground/storage";
 import { ResultTables } from "./ResultTables";
 
 const SAVE_DELAY = 400;
@@ -33,8 +33,10 @@ export function SqlTab({ lang, initialCode, initialDb }: { lang: Lang; initialCo
   const [db, setDb] = useState<DbName>(initialDb ?? "sample");
   const [{ ready, failed, batch }, setState] = useState(STARTING);
   const controller = useRef<SqlController | null>(null);
-  // The learner's saved query, kept aside when a lesson's code replaced it.
-  const [backup, setBackup] = useState<string | null>(null);
+  // The learner's saved query and its database, kept aside when a lesson's code replaced it.
+  const [backup, setBackup] = useState<{ code: string; db: DbName } | null>(null);
+  // The picker's database, readable from the delayed save.
+  const dbRef = useRef(db);
   // Only the learner's own edits are saved, so opening a lesson's code doesn't overwrite saved work.
   const unsaved = useRef<string | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -43,7 +45,7 @@ export function SqlTab({ lang, initialCode, initialDb }: { lang: Lang; initialCo
     clearTimeout(timer.current);
     if (unsaved.current === null) return;
     try {
-      saveSql(window.localStorage, unsaved.current);
+      saveQuery(window.localStorage, unsaved.current, dbRef.current);
     } catch {
       // Storage blocked: the work just isn't kept.
     }
@@ -54,7 +56,8 @@ export function SqlTab({ lang, initialCode, initialDb }: { lang: Lang; initialCo
     if (initialCode !== null) {
       try {
         backupSaved(window.localStorage, "sql");
-        setBackup(readBackup(window.localStorage, "sql"));
+        const code = readBackup(window.localStorage, "sql");
+        setBackup(code === null ? null : { code, db: readDb(window.localStorage) });
       } catch {
         // Storage blocked: nothing was saved to keep.
       }
@@ -84,6 +87,7 @@ export function SqlTab({ lang, initialCode, initialDb }: { lang: Lang; initialCo
         // Storage blocked: the sample.
       }
     }
+    dbRef.current = first;
     setDb(first);
     setState(STARTING);
     const made = makeSqlController({
@@ -114,6 +118,7 @@ export function SqlTab({ lang, initialCode, initialDb }: { lang: Lang; initialCo
   }
 
   function choose(next: DbName) {
+    dbRef.current = next;
     setDb(next);
     void controller.current?.switchTo(next);
   }
@@ -181,7 +186,9 @@ export function SqlTab({ lang, initialCode, initialDb }: { lang: Lang; initialCo
             variant="quiet"
             size="sm"
             onClick={() => {
-              edit(backup);
+              // The saved query goes back to the database it was written for.
+              if (backup.db !== dbRef.current) choose(backup.db);
+              edit(backup.code);
               try {
                 clearBackup(window.localStorage, "sql");
               } catch {
