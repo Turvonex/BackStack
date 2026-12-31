@@ -146,7 +146,8 @@ export function SqlTab({ lang, initialCode, initialDb }: { lang: Lang; initialCo
     keep(text, name);
   }
 
-  const starting = !started && !failed;
+  // Also while a database is being rebuilt, so the wait is shown and announced.
+  const starting = !ready && !failed;
 
   function onKey(e: KeyboardEvent) {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
