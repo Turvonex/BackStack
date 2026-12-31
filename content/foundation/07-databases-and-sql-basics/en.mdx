@@ -73,7 +73,7 @@ Data about different things lives in different tables, linked by keys. An `order
 
 On its own, this table only says "someone ordered book 2". To see the titles, you **join** the two tables: for each order, find the book whose `id` matches the order's `book_id`.
 
-```sql
+```sql playground db=bookshop
 SELECT orders.id, orders.customer, books.title
 FROM orders
 JOIN books ON books.id = orders.book_id;

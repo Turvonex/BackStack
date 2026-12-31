@@ -29,7 +29,7 @@ quiz:
 
 Create `migrations/021_outbox.sql`:
 
-```sql
+```sql playground db=notes@46
 create table outbox (
   id bigserial primary key,
   topic text not null,
@@ -398,7 +398,7 @@ curl -X POST http://localhost:3000/v2/notes -H "Authorization: Bearer PASTE_TOKE
 
 It answers `201`, but nothing reaches the socket yet. In psql, the event is waiting:
 
-```sql
+```sql playground db=notes@47
 select id, sent_at from outbox order by id desc limit 1;
 ```
 

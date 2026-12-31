@@ -72,7 +72,7 @@ DATABASE_URL=postgresql://user:password@localhost:5432/mydb
 
 Save this as `schema.sql` and run it in your database's SQL editor. Rows 2 and 3 share a time on purpose.
 
-```sql
+```sql playground
 create table if not exists articles (
   id integer primary key,
   title text not null,

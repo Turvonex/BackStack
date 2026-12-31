@@ -31,7 +31,7 @@ Networks drop answers. The client times out (T24) and doesn't know if the note w
 
 Create `migrations/011_idempotency_keys.sql` and run the T19 runner for both databases:
 
-```sql
+```sql playground db=notes@30
 create table idempotency_keys (
   user_id integer not null references users(id) on delete cascade,
   key text not null,

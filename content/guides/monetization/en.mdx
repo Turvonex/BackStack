@@ -75,7 +75,7 @@ Before you run the server in step 4, replace `whsec_...` with a long random valu
 
 ## 2. A plan for each user, and a list of handled events
 
-```sql
+```sql playground
 alter table users add column if not exists plan text not null default 'free';
 
 create table if not exists processed_events (

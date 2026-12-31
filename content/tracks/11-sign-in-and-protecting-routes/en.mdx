@@ -1409,7 +1409,7 @@ Now sign up a second user (`ben@example.com`), log in as Ben and read note 1 wit
 
 Finally look at the database in the Neon SQL Editor:
 
-```sql
+```sql playground db=notes@11
 select token_hash, user_id, expires_at from sessions;
 ```
 

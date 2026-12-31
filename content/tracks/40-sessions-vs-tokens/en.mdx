@@ -111,7 +111,7 @@ Put `JWT_SECRET=...` in `.env` and in `.env.test`, add it to your T27 workflow's
 
 Create `migrations/016_refresh_tokens.sql`:
 
-```sql
+```sql playground db=notes@37
 create table refresh_tokens (
   id serial primary key,
   user_id integer not null references users(id) on delete cascade,

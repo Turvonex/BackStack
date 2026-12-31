@@ -125,7 +125,7 @@ Like `WEBHOOK_SECRET` in T25, the settings are optional: without them, the Googl
 
 Create `migrations/012_google_sign_in.sql` and run the T19 runner for both databases:
 
-```sql
+```sql playground db=notes@31
 alter table users add column google_sub text unique;
 ```
 

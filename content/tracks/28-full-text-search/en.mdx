@@ -31,7 +31,7 @@ Postgres can split text into words, drop small common words (the, a, on) and red
 
 Create `migrations/008_notes_search.sql` and run the T19 runner for both databases:
 
-```sql
+```sql playground db=notes@25
 alter table notes add column search tsvector generated always as (to_tsvector('english', text)) stored;
 create index notes_search_idx on notes using gin (search);
 ```

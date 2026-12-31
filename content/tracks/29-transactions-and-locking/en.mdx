@@ -31,7 +31,7 @@ When two requests read the same value, decide, and write, they can both decide o
 
 Create `migrations/009_credits_and_pins.sql` and run the T19 runner for both databases:
 
-```sql
+```sql playground db=notes@28
 alter table users add column credits integer not null default 10;
 alter table notes add column pinned boolean not null default false;
 ```

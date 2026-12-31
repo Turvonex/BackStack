@@ -70,7 +70,7 @@ DATABASE_URL=postgresql://user:password@localhost:5432/mydb
 
 Save this as `schema.sql` and run it in your database's SQL editor. A subscription points at one price row, not at the plan, so a new price does not touch it. Prices are whole cents.
 
-```sql
+```sql playground
 create table if not exists plans (
   id text primary key,
   name text not null

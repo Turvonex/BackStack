@@ -50,7 +50,7 @@ Remember T11's rule of thumb: answer `404` when the existence of the thing is it
 
 You add the role to the users table, so you need a **migration** (T9): a new numbered file, never an edit of `schema.sql`. Create `003_add_role.sql` in your project folder:
 
-```sql
+```sql playground db=notes@9
 -- 003_add_role.sql
 
 alter table users
