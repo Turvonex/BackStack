@@ -286,7 +286,7 @@ Do not run this schema on your T8 database. It already has a `notes` table, so `
 
 Did you run it on your T8 database by mistake? Check which case you are in. Open the SQL Editor of your **T8** Neon project (not the fresh one) and run:
 
-```sql playground db=notes@9
+```sql
 select column_name from information_schema.columns where table_schema = 'public' and table_name = 'notes';
 ```
 

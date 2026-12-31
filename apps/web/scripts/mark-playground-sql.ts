@@ -15,9 +15,13 @@ const SKIP: Record<string, string> = {
   "guides/sandbox#1": "create database: the playground can't switch to the new database",
   "guides/sessions#2": "updates no row: no database has a session",
   "tracks/08-connecting-to-a-database#2": "shows an SQL injection",
+  "tracks/09-designing-your-tables#3": "asks about the learner's own T8 database",
   "tracks/09-designing-your-tables#5": "meant to fail on the foreign key",
   "tracks/09-designing-your-tables#6": "meant to fail on the duplicate email",
+  "tracks/10-sign-up-and-passwords#1": "demo hashes aren't argon2",
+  "tracks/11-sign-in-and-protecting-routes#1": "the lesson's own session row isn't in the demo data",
   "tracks/15-roles-and-access-control#2": "updates no row: no database has asha@example.com",
+  "tracks/47-the-outbox-pattern#2": "the lesson's own outbox event isn't in the demo data",
 };
 
 /** Schema files a learner runs on a new database; the usual order would pick the bookshop. */
