@@ -8,6 +8,7 @@ import { pickInitial, Playground } from "./Playground";
 import { ResultTables } from "./ResultTables";
 import { SqlTab } from "./SqlTab";
 import { NOTES_LESSONS } from "@/lib/playground/databases";
+import { takeHandoff } from "@/lib/playground/storage";
 
 describe("Playground", () => {
   it("renders three tab buttons with the role tab", () => {
@@ -29,7 +30,12 @@ describe("pickInitial", () => {
     expect(pickInitial(null, "local")).toEqual({ tab: "local", sqlCode: null, sqlDb: null, nodeCode: null });
   });
   it("a sql handoff selects SQL and carries its code", () => {
-    expect(pickInitial({ tab: "sql", code: "select 1" }, "node")).toEqual({ tab: "sql", sqlCode: "select 1", sqlDb: null, nodeCode: null });
+    expect(pickInitial({ tab: "sql", code: "select 1" }, "node")).toEqual({ tab: "sql", sqlCode: "select 1", sqlDb: "sample", nodeCode: null });
+  });
+  it("a sql handoff whose database was dropped opens the sample, not the saved choice", () => {
+    const store = new Map<string, string>([["bs_playground_handoff", JSON.stringify({ tab: "sql", code: "select 1", db: "notes@999" })]]);
+    const handoff = takeHandoff({ getItem: (k) => store.get(k) ?? null, setItem: () => {}, removeItem: () => {} });
+    expect(pickInitial(handoff, "sql").sqlDb).toBe("sample");
   });
   it("a sql handoff with a database carries it", () => {
     expect(pickInitial({ tab: "sql", code: "select 1", db: "notes@14" }, "sql").sqlDb).toBe("notes@14");

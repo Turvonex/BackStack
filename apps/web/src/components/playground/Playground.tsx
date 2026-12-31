@@ -19,7 +19,8 @@ export function pickInitial(handoff: Handoff | null, initialTab: Tab) {
   return {
     tab: handoff?.tab ?? initialTab,
     sqlCode: handoff?.tab === "sql" ? handoff.code : null,
-    sqlDb: handoff?.tab === "sql" ? (handoff.db ?? null) : null,
+    // A lesson's block with no database, or one we don't have, runs on the sample.
+    sqlDb: handoff?.tab === "sql" ? (handoff.db ?? "sample") : null,
     nodeCode: handoff?.tab === "node" ? handoff.code : null,
   };
 }
