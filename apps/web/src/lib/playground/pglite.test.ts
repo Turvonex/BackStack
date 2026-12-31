@@ -34,7 +34,7 @@ describe("loadPglite", () => {
       const count = async (sql: string) => (await b.query<{ n: number }>(sql)).rows[0]!.n;
       expect(await count("select count(*)::int as n from pg_tables where tablename = 't'")).toBe(0);
       expect(await count("select count(*)::int as n from pg_roles where rolname = 'reader'")).toBe(0);
-      expect((await b.query<{ version: string }>("select version()")).rows[0]!.version).toMatch(/^PostgreSQL \d+/);
+      expect((await b.query<{ version: string }>("select version()")).rows[0]!.version).toMatch(/^PostgreSQL 19\./);
     } finally {
       await a.close();
       await b.close();
