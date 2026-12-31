@@ -5,7 +5,8 @@ vi.mock("next/navigation", () => ({
   useRouter: () => ({ refresh: () => {} }),
 }));
 
-import { CodeBlock, codeLabel } from "./CodeBlock";
+import { CodeBlock, codeLabel, playgroundTab } from "./CodeBlock";
+import { OpenInPlayground } from "./OpenInPlayground";
 import { headingComponents } from "./Headings";
 import { OnThisPage } from "./OnThisPage";
 import { LessonFinish } from "./LessonFinish";
@@ -43,6 +44,54 @@ describe("CodeBlock", () => {
   it("still offers copy without a language", () => {
     const html = renderToStaticMarkup(<CodeBlock>{fence(null, "x")}</CodeBlock>);
     expect(html).toContain("Copy");
+  });
+});
+
+describe("playgroundTab", () => {
+  it("sends SQL to the SQL tab and JavaScript to the Node tab, and nothing else", () => {
+    expect(playgroundTab("language-sql")).toBe("sql");
+    expect(playgroundTab("language-js")).toBe("node");
+    expect(playgroundTab("language-javascript")).toBe("node");
+    for (const other of ["language-ts", "language-go", "language-rust", "language-bash", "language-json", undefined]) {
+      expect(playgroundTab(other)).toBeNull();
+    }
+  });
+});
+
+describe("Open in playground", () => {
+  const block = (lang: string) => renderToStaticMarkup(<CodeBlock>{fence(lang, "x")}</CodeBlock>);
+
+  it("is offered on SQL and JavaScript blocks", () => {
+    expect(block("sql")).toContain("Open in playground");
+    expect(block("js")).toContain("Open in playground");
+  });
+
+  it("is not offered on other languages", () => {
+    for (const lang of ["ts", "go", "bash"]) expect(block(lang)).not.toContain("Open in playground");
+  });
+
+  it("follows the Node switcher: only the JavaScript pane has it", () => {
+    const { pre: Pre } = trackComponents("node");
+    const pane = (lang: string) =>
+      renderToStaticMarkup(
+        <Pre>
+          <code className={`language-${lang}`} data-flavored="">x</code>
+        </Pre>,
+      );
+    expect(pane("js")).toContain("aria-pressed");
+    expect(pane("js")).toContain("Open in playground");
+    expect(pane("ts")).not.toContain("Open in playground");
+  });
+
+  it("hands the code over, then loads the playground on the right tab", () => {
+    const saved = new Map<string, string>();
+    const assign = vi.fn();
+    vi.stubGlobal("sessionStorage", { setItem: (k: string, v: string) => saved.set(k, v) });
+    vi.stubGlobal("location", { assign });
+    OpenInPlayground({ tab: "sql", code: "select 1;" }).props.onClick();
+    expect(JSON.parse(saved.get("bs_playground_handoff")!)).toEqual({ tab: "sql", code: "select 1;" });
+    expect(assign).toHaveBeenCalledWith("/playground?tab=sql");
+    vi.unstubAllGlobals();
   });
 });
 

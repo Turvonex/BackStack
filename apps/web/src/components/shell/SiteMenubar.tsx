@@ -90,6 +90,13 @@ export function SiteMenubar({
               <Icon name="lab" />
               {t(lang, "lab.challengesTitle")}
             </LinkItem>
+            {/* A plain <a>, not LinkItem: the playground needs a full load to get its headers. */}
+            <Menubar.Item asChild className={item}>
+              <a href="/playground">
+                <Icon name="playground" />
+                {t(lang, "nav.playground")}
+              </a>
+            </Menubar.Item>
             {challenges.length > 0 ? <Menubar.Separator className={separator} /> : null}
             {challenges.map((c) => (
               <LinkItem key={c.slug} href={`/lab/${c.slug}`}>

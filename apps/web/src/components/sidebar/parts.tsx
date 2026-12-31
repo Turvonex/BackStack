@@ -13,6 +13,12 @@ const paths = {
     </>
   ),
   guides: <path d="M5 4h11l3 3v13H5zM9 10h6M9 14h6" />,
+  playground: (
+    <>
+      <rect x="3" y="3" width="18" height="18" rx="3" />
+      <path d="M10 8.5l5.5 3.5-5.5 3.5z" />
+    </>
+  ),
 
   flame: <path d="M12 3c1 4 5 5 5 10a5 5 0 0 1-10 0c0-3 2-4 2-6 1 1 2 2 3 2 0-2-1-4 0-6z" />,
   play: <path d="M5 3l14 9-14 9z" />,

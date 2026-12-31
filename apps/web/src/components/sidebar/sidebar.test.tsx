@@ -8,6 +8,11 @@ vi.mock("next/navigation", () => ({
   useRouter: () => ({ refresh: () => {}, push: () => {} }),
 }));
 
+// Marks what goes through next/link: in static HTML it is otherwise the same bare <a>.
+vi.mock("next/link", () => ({
+  default: ({ transitionTypes: _t, prefetch: _p, ...props }: Record<string, unknown>) => <a data-next-link="" {...props} />,
+}));
+
 import { Sidebar } from "./Sidebar";
 import { MenuProgress, menuLinks } from "./AccountMenu";
 import { isActive } from "./SidebarControls";
@@ -48,7 +53,7 @@ const ICON = "group-data-[collapsible=icon]/side:";
 describe("Sidebar icon rail (Animate UI sidebar)", () => {
   it("marks each headline link as a sidebar menu button, so the gliding highlight and the fold find it", () => {
     const html = render({ status: "signedOut" }, null);
-    expect(html.match(/<a[^>]*data-sidebar="menu-button"/g)).toHaveLength(6);
+    expect(html.match(/<a[^>]*data-sidebar="menu-button"/g)).toHaveLength(7);
   });
   it("shrinks links to their icon and fades the label in the rail, keeping the label as the link's name", () => {
     const html = render({ status: "signedOut" }, null);
@@ -102,7 +107,7 @@ describe("Sidebar", () => {
 
   it("shows only the headline links, with Guides and Lab linked", () => {
     const html = render({ status: "signedOut" }, null);
-    for (const label of [">Home<", ">Foundations<", ">Your track<", ">How it works<", ">Guides<", ">Lab<"]) expect(html).toContain(label);
+    for (const label of [">Home<", ">Foundations<", ">Your track<", ">How it works<", ">Guides<", ">Lab<", ">Playground<"]) expect(html).toContain(label);
     for (const gone of ["Basic topics", ">Introduction<"]) expect(html).not.toContain(gone);
     expect(html).toContain('href="/learn"');
     expect(html).toContain('href="/#intro"');
@@ -111,6 +116,15 @@ describe("Sidebar", () => {
     expect(html).not.toContain(">Soon<");
     expect(html).not.toContain('aria-disabled="true"');
     expect(html).not.toContain("Lesson 3"); // no lesson list
+  });
+
+  it("links to the playground with a plain anchor after Lab, so the page loads fully", () => {
+    const html = render({ status: "signedOut" }, null);
+    const tag = (href: string) => html.match(new RegExp(`<a[^>]*href="${href}"[^>]*>`))?.[0] ?? "";
+    expect(tag("/lab")).toContain("data-next-link"); // control: the mock marks Next links
+    expect(tag("/playground")).toContain('data-sidebar="menu-button"');
+    expect(tag("/playground")).not.toContain("data-next-link");
+    expect(html.indexOf('href="/playground"')).toBeGreaterThan(html.indexOf('href="/lab"'));
   });
 
   it("links to the track section of /learn", () => {
