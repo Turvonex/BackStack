@@ -50,15 +50,15 @@ describe("lesson SQL marked for the playground", () => {
     expect(create.map((b) => b.db)).toEqual(["empty"]);
   });
 
-  const numbered = blocks.map((block, i) => ({
-    ...block,
-    path: relative(contentRoot, block.file).replaceAll("\\", "/"),
-    n: blocks.slice(0, i + 1).filter((b) => b.file === block.file).length,
-  }));
+  // Names are built here: vitest cuts long $variables short, and the failing lesson must be readable.
+  const numbered = blocks.map((block, i) => {
+    const n = blocks.slice(0, i + 1).filter((b) => b.file === block.file).length;
+    return [`${relative(contentRoot, block.file).replaceAll("\\", "/")} playground block ${n} on ${block.db}`, block] as const;
+  });
 
   it.each(numbered)(
-    "$path block $n runs on $db",
-    async ({ db, code }) => {
+    "%s",
+    async (_name, { db, code }) => {
       await session.reset(seedFor(parseDbName(db) ?? "sample"));
       expect({ code, error: (await session.exec(code)).error }).toEqual({ code, error: null });
     },
