@@ -70,6 +70,20 @@ describe("Postgres session", () => {
     expect(row).toEqual(["infinity", "2020-01-01 10:00:00", "2020-01-01", "\\x01ff", '["9007199254740993"]']);
   });
 
+  it("keeps date, timestamp and bytea arrays as Postgres writes them", async () => {
+    const [row] = (await rows(
+      `select array[timestamp '2020-01-01 10:00'], array[date '2020-01-01'], array['\\x01ff'::bytea]`,
+    ))!;
+    expect(row).toEqual(['{"2020-01-01 10:00:00"}', "{2020-01-01}", '{"\\\\x01ff"}']);
+  });
+
+  it("runs a query issued during a reset against the new database", async () => {
+    const reset = session.reset("create table fresh(a int); insert into fresh values (9);");
+    const batch = session.exec("select a from fresh");
+    await reset;
+    expect(await batch).toMatchObject({ results: [{ columns: ["a"], values: [[9]] }], error: null });
+  }, TIMEOUT);
+
   it("caps rows at 1000 per result", async () => {
     const batch = await session.exec("select generate_series(1, 5000); select 1");
     expect(batch.results.map((r) => r.values.length)).toEqual([1000, 1]);

@@ -8,8 +8,8 @@ export type PgSession = { exec(sql: string): Promise<SqlBatch>; reset(seed: stri
 
 /** Rows kept per result; a runaway query must not fill the tab's memory. */
 const MAX_ROWS = 1000;
-/** date, timestamp (no zone) and bytea: a JavaScript value would shift or garble them, so keep Postgres' text. */
-const KEEP_TEXT = new Set([17, 1082, 1114]);
+/** date, timestamp (no zone), bytea and their arrays: a JavaScript value would shift or garble them, so keep Postgres' text. */
+const KEEP_TEXT = new Set([17, 1082, 1114, 1001, 1182, 1115]);
 
 // PGlite hangs or crashes waiting for data that never comes.
 const COPY_STDIN = /\bcopy\b[\s\S]*\bfrom\s+stdin\b/i;
@@ -59,9 +59,17 @@ export async function makePgSession(create: () => Promise<PGlite>, seed: string)
     return lost ? text : formatCell(value);
   };
 
+  // One operation at a time: a query must not see the database while reset() is replacing it.
+  let queue: Promise<unknown> = Promise.resolve();
+  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = queue.then(fn, fn);
+    queue = next;
+    return next;
+  };
+
   await open(seed);
 
-  return {
+  const session: PgSession = {
     // PGlite's exec() drops every result when one statement fails and holds all rows in memory,
     // so read the server's reply as it streams. Postgres runs the script as one transaction:
     // an error undoes whatever the script hadn't committed.
@@ -77,6 +85,7 @@ export async function makePgSession(create: () => Promise<PGlite>, seed: string)
       let uncommitted = 0;
       let truncated = false;
       const parser = new protocol.Parser();
+      const instance = db;
       try {
         await db.runExclusive(() =>
           db.execProtocolRawStream(protocol.serialize.query(sql), {
@@ -111,7 +120,7 @@ export async function makePgSession(create: () => Promise<PGlite>, seed: string)
           }),
         );
       } catch {
-        dead = true;
+        if (db === instance) dead = true;
         return fail(CRASHED);
       }
       const results = tables.map(({ columns, types, rows }) => ({
@@ -125,5 +134,11 @@ export async function makePgSession(create: () => Promise<PGlite>, seed: string)
       await open(next);
     },
     close: shut,
+  };
+
+  return {
+    exec: (sql) => serial(() => session.exec(sql)),
+    reset: (next) => serial(() => session.reset(next)),
+    close: () => serial(() => session.close()),
   };
 }
