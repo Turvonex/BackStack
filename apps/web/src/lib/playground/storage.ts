@@ -1,12 +1,15 @@
 /** Playground work kept in the browser: no account, nothing sent to the API. */
 
+import { parseDbName, type DbName } from "./dbName";
+
 export type Store = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 export type PlaygroundTab = "sql" | "node";
 export type NodeFiles = { "server.js": string };
-export type Handoff = { tab: PlaygroundTab; code: string };
+export type Handoff = { tab: PlaygroundTab; code: string; db?: DbName };
 
 export const SQL_KEY = "bs_playground_sql";
 export const NODE_KEY = "bs_playground_node";
+export const DB_KEY = "bs_playground_db";
 /** sessionStorage: code a lesson's "Open in playground" button hands over. */
 export const HANDOFF_KEY = "bs_playground_handoff";
 
@@ -80,6 +83,14 @@ export function saveSql(store: Store, text: string): void {
   set(store, SQL_KEY, text);
 }
 
+export function readDb(store: Store): DbName {
+  return parseDbName(get(store, DB_KEY)) ?? "sample";
+}
+
+export function saveDb(store: Store, name: DbName): void {
+  set(store, DB_KEY, name);
+}
+
 export function readNodeFiles(store: Store): NodeFiles {
   const value = parse(get(store, NODE_KEY)) as { "server.js"?: unknown } | null;
   return typeof value?.["server.js"] === "string" ? { "server.js": value["server.js"] } : { "server.js": STARTER_SERVER };
@@ -95,7 +106,7 @@ export function writeHandoff(store: Store, handoff: Handoff): void {
 
 /** The lesson's code, once: it is removed as it is read. */
 export function takeHandoff(store: Store): Handoff | null {
-  const value = parse(get(store, HANDOFF_KEY)) as { tab?: unknown; code?: unknown } | null;
+  const value = parse(get(store, HANDOFF_KEY)) as { tab?: unknown; code?: unknown; db?: unknown } | null;
   try {
     store.removeItem(HANDOFF_KEY);
   } catch {
@@ -103,7 +114,8 @@ export function takeHandoff(store: Store): Handoff | null {
   }
   if (value?.tab !== "sql" && value?.tab !== "node") return null;
   if (typeof value.code !== "string" || value.code.length > MAX_CODE) return null;
-  return { tab: value.tab, code: value.code };
+  const db = parseDbName(value.db);
+  return { tab: value.tab, code: value.code, ...(db ? { db } : {}) };
 }
 
 const BACKUP = { sql: `${SQL_KEY}_backup`, node: `${NODE_KEY}_backup` } as const;

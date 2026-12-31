@@ -14,6 +14,9 @@ import {
   backupSaved,
   readBackup,
   clearBackup,
+  DB_KEY,
+  readDb,
+  saveDb,
 } from "./storage";
 
 function memory() {
@@ -68,6 +71,20 @@ describe("lesson handoff", () => {
     expect(takeHandoff(store)).toBeNull();
   });
 
+  it("carries the database", () => {
+    const store = memory();
+    writeHandoff(store, { tab: "sql", code: "select 1", db: "notes@14" });
+    expect(takeHandoff(store)).toEqual({ tab: "sql", code: "select 1", db: "notes@14" });
+  });
+
+  it("drops a database it doesn't know and keeps the code", () => {
+    const store = memory();
+    store.setItem(HANDOFF_KEY, JSON.stringify({ tab: "sql", code: "select 1", db: "notes@999" }));
+    const handoff = takeHandoff(store);
+    expect(handoff).toEqual({ tab: "sql", code: "select 1" });
+    expect(handoff && "db" in handoff).toBe(false);
+  });
+
   it("refuses an unknown tab or very long code", () => {
     const store = memory();
     store.setItem(HANDOFF_KEY, JSON.stringify({ tab: "python", code: "x" }));
@@ -96,5 +113,25 @@ describe("backup before lesson code replaces saved work", () => {
     const store = memory();
     backupSaved(store, "sql");
     expect(readBackup(store, "sql")).toBeNull();
+  });
+});
+
+describe("chosen database", () => {
+  it("is kept under its own key", () => {
+    const store = memory();
+    saveDb(store, "notes@14");
+    expect(DB_KEY).toBe("bs_playground_db");
+    expect(store.map.get(DB_KEY)).toBe("notes@14");
+    expect(readDb(store)).toBe("notes@14");
+  });
+
+  it("is sample when missing, unknown or unreadable", () => {
+    const store = memory();
+    expect(readDb(store)).toBe("sample");
+    for (const bad of ["drop", "notes@abc"]) {
+      store.setItem(DB_KEY, bad);
+      expect(readDb(store)).toBe("sample");
+    }
+    expect(readDb({ ...store, getItem: () => { throw new Error("denied"); } })).toBe("sample");
   });
 });

@@ -1,20 +1,11 @@
+import { parseDbName, type DbName } from "./dbName";
 import { MIGRATIONS } from "./notes/migrations";
 import { BOOKS_SQL, SAMPLE_SQL } from "./sample";
 
-/** A database the playground can build. `notes@N` is the course's notes app as of lesson N. */
-export type DbName = "sample" | "bookshop" | "empty" | `notes@${number}`;
-
-const LAST_LESSON = 47;
+export { parseDbName, type DbName };
 
 /** The lessons where the notes database changes, for the picker. */
 export const NOTES_LESSONS: number[] = [...new Set(MIGRATIONS.map((m) => m.lesson))];
-
-/** The name if it is one of ours, else null. */
-export function parseDbName(value: unknown): DbName | null {
-  if (value === "sample" || value === "bookshop" || value === "empty") return value;
-  if (typeof value !== "string" || !/^notes@[1-9]\d?$/.test(value)) return null;
-  return Number(value.slice("notes@".length)) <= LAST_LESSON ? (value as DbName) : null;
-}
 
 // SQLite numbers an INTEGER PRIMARY KEY by itself; Postgres has to be told, starting after the seeded rows.
 const autoIds = (next: Record<string, number>) =>

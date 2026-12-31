@@ -1,16 +1,17 @@
 "use client";
 
 import { t } from "@/lib/i18n";
+import type { DbName } from "@/lib/playground/dbName";
 import { writeHandoff } from "@/lib/playground/storage";
 
 /**
  * Takes a lesson's code to the playground. A full load (location.assign), not the router: the
  * playground's isolation headers only arrive with a new document.
  */
-export function OpenInPlayground({ tab, code }: { tab: "sql" | "node"; code: string }) {
+export function OpenInPlayground({ tab, code, db }: { tab: "sql" | "node"; code: string; db?: DbName }) {
   const open = () => {
     try {
-      writeHandoff(sessionStorage, { tab, code });
+      writeHandoff(sessionStorage, { tab, code, db });
     } catch {
       // storage blocked: the playground opens without the code
     }
