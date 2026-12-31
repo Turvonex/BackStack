@@ -25,7 +25,7 @@ A cookie suits a website, because the browser sends it by itself. Apps and scrip
 
 Start with the [Authentication](/guides/authentication) guide: its folder, its `.env` and one signed-up account (`member@example.com`). Nothing new to install. Add the `sessions` table to `schema.sql` and run it:
 
-```sql
+```sql playground
 create table if not exists sessions (
   token_hash text primary key,
   user_id integer not null references users (id) on delete cascade,

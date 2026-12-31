@@ -78,7 +78,7 @@ DATABASE_URL=postgresql://user:password@localhost:5432/mydb
 
 Save this as `schema.sql` and run it in your database's SQL editor. It is the `users` table from [designing your tables](/learn/track/09-designing-your-tables).
 
-```sql
+```sql playground db=empty
 create table if not exists users (
   id serial primary key,
   email text not null unique,

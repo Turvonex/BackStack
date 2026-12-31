@@ -1,3 +1,4 @@
+import { isValidElement } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 
@@ -91,6 +92,31 @@ describe("Open in playground", () => {
     expect(pane("js")).toContain("aria-pressed");
     expect(pane("js")).toContain("Open in playground");
     expect(pane("ts")).not.toContain("Open in playground");
+  });
+
+  it("hands a SQL block's database to the button, and none for JavaScript", () => {
+    const props = (lang: string) => {
+      const found: Record<string, unknown>[] = [];
+      const walk = (node: unknown): void => {
+        if (Array.isArray(node)) return node.forEach(walk);
+        if (!isValidElement<Record<string, unknown>>(node)) return;
+        if (node.type === OpenInPlayground) found.push(node.props);
+        walk(node.props.children);
+      };
+      walk(CodeBlock({ children: <code className={`language-${lang}`} {...{ "data-playground": "notes@14" }}>x</code> }));
+      return found[0];
+    };
+    expect(props("sql")).toEqual({ tab: "sql", code: "x", db: "notes@14" });
+    expect(props("js")?.db).toBeUndefined();
+  });
+
+  it("puts the database in the handoff", () => {
+    const saved = new Map<string, string>();
+    vi.stubGlobal("sessionStorage", { setItem: (k: string, v: string) => saved.set(k, v) });
+    vi.stubGlobal("location", { assign: vi.fn() });
+    OpenInPlayground({ tab: "sql", code: "select 1;", db: "bookshop" }).props.onClick();
+    expect(JSON.parse(saved.get("bs_playground_handoff")!)).toEqual({ tab: "sql", code: "select 1;", db: "bookshop" });
+    vi.unstubAllGlobals();
   });
 
   it("hands the code over, then loads the playground on the right tab", () => {

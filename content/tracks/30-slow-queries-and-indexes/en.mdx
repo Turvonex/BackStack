@@ -289,7 +289,7 @@ Read it from the inside out. **Seq Scan** read all 100,001 rows, **Sort** put th
 
 Create `migrations/010_notes_user_created_index.sql` and run the T19 runner for both databases:
 
-```sql
+```sql playground db=notes@29
 create index notes_user_created_idx on notes (user_id, created_at, id);
 ```
 

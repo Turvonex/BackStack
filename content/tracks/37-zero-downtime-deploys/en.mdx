@@ -33,7 +33,7 @@ Run every migration below with the T19 runner for both databases (`.env` and `.e
 
 Create `migrations/013_notes_body.sql` and run it **before** deploy 1. Old code ignores the new column, so this is safe.
 
-```sql
+```sql playground db=notes@35
 alter table notes add column body text;
 ```
 

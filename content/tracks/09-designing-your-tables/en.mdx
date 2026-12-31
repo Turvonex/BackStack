@@ -46,7 +46,7 @@ Nothing uses `users` and `sessions` yet. Section 4 teaches sign-up and sign-in, 
 
 Make a new project folder (copy the setup from T8: the `.env` file, `.gitignore`, and the install for your language). Create `schema.sql`:
 
-```sql
+```sql playground db=empty
 -- schema.sql
 
 create table users (
@@ -332,7 +332,7 @@ cargo run --bin run-sql -- schema.sql
 
 You should see `Applied schema.sql`. Open the Neon SQL Editor and check the tables exist:
 
-```sql
+```sql playground db=notes@9
 select table_name from information_schema.tables where table_schema = 'public';
 ```
 

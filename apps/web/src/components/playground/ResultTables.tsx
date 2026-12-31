@@ -3,8 +3,8 @@ import { t, type Lang } from "@/lib/i18n";
 import type { ResultTable } from "@/lib/tryit/sql";
 
 /** One table per result; a wide one scrolls inside its own box. */
-export function ResultTables({ lang, results }: { lang: Lang; results: ResultTable[] }) {
-  return results.map((table, i) =>
+export function ResultTables({ lang, results, truncated = false }: { lang: Lang; results: ResultTable[]; truncated?: boolean }) {
+  const tables = results.map((table, i) =>
     table.values.length === 0 ? (
       <p key={i} className="mt-3 text-[12.5px] text-subtle">{t(lang, "playground.sql.noRows")}</p>
     ) : (
@@ -29,5 +29,11 @@ export function ResultTables({ lang, results }: { lang: Lang; results: ResultTab
         </table>
       </div>
     ),
+  );
+  return (
+    <>
+      {truncated ? <p className="mt-3 text-[12.5px] text-subtle">{t(lang, "playground.sql.truncated")}</p> : null}
+      {tables}
+    </>
   );
 }

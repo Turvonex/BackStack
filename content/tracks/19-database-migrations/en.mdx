@@ -376,7 +376,7 @@ In Rust, delete `src/bin/run-sql.rs`.
 
 Create `migrations/005_notes_updated_at.sql`:
 
-```sql
+```sql playground db=notes@17
 alter table notes add column updated_at timestamptz;
 ```
 

@@ -11,9 +11,15 @@ import {
   STARTER_SQL,
   takeHandoff,
   writeHandoff,
+  saveQuery,
   backupSaved,
   readBackup,
   clearBackup,
+  DB_KEY,
+  readDb,
+  saveDb,
+  readSaved,
+  readSqlBackup,
 } from "./storage";
 
 function memory() {
@@ -68,6 +74,20 @@ describe("lesson handoff", () => {
     expect(takeHandoff(store)).toBeNull();
   });
 
+  it("carries the database", () => {
+    const store = memory();
+    writeHandoff(store, { tab: "sql", code: "select 1", db: "notes@14" });
+    expect(takeHandoff(store)).toEqual({ tab: "sql", code: "select 1", db: "notes@14" });
+  });
+
+  it("drops a database it doesn't know and keeps the code", () => {
+    const store = memory();
+    store.setItem(HANDOFF_KEY, JSON.stringify({ tab: "sql", code: "select 1", db: "notes@999" }));
+    const handoff = takeHandoff(store);
+    expect(handoff).toEqual({ tab: "sql", code: "select 1" });
+    expect(handoff && "db" in handoff).toBe(false);
+  });
+
   it("refuses an unknown tab or very long code", () => {
     const store = memory();
     store.setItem(HANDOFF_KEY, JSON.stringify({ tab: "python", code: "x" }));
@@ -96,5 +116,72 @@ describe("backup before lesson code replaces saved work", () => {
     const store = memory();
     backupSaved(store, "sql");
     expect(readBackup(store, "sql")).toBeNull();
+  });
+});
+
+describe("chosen database", () => {
+  it("is kept under its own key", () => {
+    const store = memory();
+    saveDb(store, "notes@14");
+    expect(DB_KEY).toBe("bs_playground_db");
+    expect(store.map.get(DB_KEY)).toBe("notes@14");
+    expect(readDb(store)).toBe("notes@14");
+  });
+
+  it("is sample when missing, unknown or unreadable", () => {
+    const store = memory();
+    expect(readDb(store)).toBe("sample");
+    for (const bad of ["drop", "notes@abc"]) {
+      store.setItem(DB_KEY, bad);
+      expect(readDb(store)).toBe("sample");
+    }
+    expect(readDb({ ...store, getItem: () => { throw new Error("denied"); } })).toBe("sample");
+  });
+});
+
+describe("saveQuery", () => {
+  it("keeps the database with the query", () => {
+    const data = new Map<string, string>();
+    const store = {
+      getItem: (k: string) => data.get(k) ?? null,
+      setItem: (k: string, v: string) => void data.set(k, v),
+      removeItem: (k: string) => void data.delete(k),
+    };
+    saveQuery(store, "select 1", "notes@14");
+    expect(readSql(store)).toBe("select 1");
+    expect(readDb(store)).toBe("notes@14");
+  });
+});
+
+describe("the saved query and database are a pair", () => {
+  it("gives back both", () => {
+    const store = memory();
+    saveQuery(store, "select 1", "notes@14");
+    expect(readSaved(store)).toEqual({ code: "select 1", db: "notes@14" });
+  });
+
+  it("opens the starter on sample when no query is saved, whatever database was chosen", () => {
+    const store = memory();
+    expect(readSaved(store)).toEqual({ code: STARTER_SQL, db: "sample" });
+    saveDb(store, "bookshop");
+    expect(readSaved(store)).toEqual({ code: STARTER_SQL, db: "sample" });
+  });
+
+  it("backs the pair up together, so a later database choice doesn't change it", () => {
+    const store = memory();
+    saveQuery(store, "select 42", "notes@14");
+    backupSaved(store, "sql");
+    saveQuery(store, "lesson code", "bookshop");
+    expect(readSqlBackup(store)).toEqual({ code: "select 42", db: "notes@14" });
+    clearBackup(store, "sql");
+    expect(readSqlBackup(store)).toBeNull();
+    expect([...store.map.keys()].filter((k) => k.includes("backup"))).toEqual([]);
+  });
+
+  it("restores on sample when the backup has no database", () => {
+    const store = memory();
+    store.setItem(`${SQL_KEY}_backup`, "select 7");
+    store.setItem(DB_KEY, "bookshop");
+    expect(readSqlBackup(store)).toEqual({ code: "select 7", db: "sample" });
   });
 });

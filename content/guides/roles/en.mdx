@@ -24,7 +24,7 @@ Start with the [Authentication](/guides/authentication) guide: its folder, its `
 
 Save this as `schema.sql` (replace the old one) and run it in your database's SQL editor. The `check` refuses any other value, and the default means nobody becomes an admin by accident.
 
-```sql
+```sql playground db=empty
 create table if not exists users (
   id serial primary key,
   email text not null unique,

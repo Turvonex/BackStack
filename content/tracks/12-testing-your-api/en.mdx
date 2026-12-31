@@ -454,7 +454,7 @@ pub fn test_pool() -> PgPool {
 
 One statement empties all three tables:
 
-```sql
+```sql playground db=notes@12
 truncate users, notes, sessions restart identity cascade
 ```
 

@@ -29,7 +29,7 @@ quiz:
 
 Create `migrations/021_outbox.sql`:
 
-```sql
+```sql playground db=notes@46
 create table outbox (
   id bigserial primary key,
   topic text not null,

@@ -76,7 +76,7 @@ Add `uploads/` to `.gitignore` and `.dockerignore`.
 
 Create `migrations/006_attachments.sql`:
 
-```sql
+```sql playground db=notes@19
 alter table notes add column attachment_path text, add column attachment_type text;
 ```
 

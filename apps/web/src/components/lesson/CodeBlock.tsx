@@ -1,5 +1,6 @@
 import { isValidElement, type ComponentProps, type ReactNode } from "react";
 import { textOf } from "@/lib/lessonHeadings";
+import { parseDbName } from "@/lib/playground/dbName";
 import { CopyCodeButton } from "./CopyCodeButton";
 import { OpenInPlayground } from "./OpenInPlayground";
 
@@ -60,14 +61,16 @@ export function CodeBlock({ switcher, ...props }: ComponentProps<"pre"> & { swit
   const className = typeof childProps?.className === "string" ? childProps.className : undefined;
   const label = codeLabel(className);
   // Only blocks the lesson marks (```sql playground, see remarkPlayground) run as they are.
-  const tab = childProps?.["data-playground"] !== undefined ? playgroundTab(className) : null;
+  const marker = childProps?.["data-playground"];
+  const tab = marker !== undefined ? playgroundTab(className) : null;
+  const db = tab === "sql" ? (parseDbName(marker) ?? "sample") : undefined;
   const code = textOf(child).replace(/\n$/, "");
   return (
     <figure className="code-block">
       <figcaption className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-3 py-1.5 text-xs text-subtle">
         {switcher ?? <span>{label ?? ""}</span>}
         <span className="ml-auto flex items-center gap-1">
-          {tab ? <OpenInPlayground tab={tab} code={code} /> : null}
+          {tab ? <OpenInPlayground tab={tab} code={code} db={db} /> : null}
           <CopyCodeButton text={code} />
         </span>
       </figcaption>

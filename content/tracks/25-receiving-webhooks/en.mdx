@@ -106,7 +106,7 @@ Add the printed value to `.env` as `WEBHOOK_SECRET=...`, and later to Render's e
 
 Create `migrations/007_processed_events.sql` and run the T19 runner for both databases:
 
-```sql
+```sql playground db=notes@22
 create table processed_events (id text primary key, type text not null, received_at timestamptz not null default now());
 ```
 
