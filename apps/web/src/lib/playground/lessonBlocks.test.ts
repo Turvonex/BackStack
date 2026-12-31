@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { parseDbName, seedFor } from "./databases";
@@ -44,12 +44,26 @@ describe("lesson SQL marked for the playground", () => {
     expect(names.filter(({ db }) => parseDbName(db) === null)).toEqual([]);
   });
 
-  it("runs each block against its database", async () => {
-    for (const { file, db, code } of blocks) {
+  // The lesson says a new database starts empty.
+  it("runs lesson 08's CREATE TABLE on an empty database", () => {
+    const create = blocks.filter((b) => b.file.includes("08-connecting-to-a-database") && /create table notes/i.test(b.code));
+    expect(create.map((b) => b.db)).toEqual(["empty"]);
+  });
+
+  const numbered = blocks.map((block, i) => ({
+    ...block,
+    path: relative(contentRoot, block.file).replaceAll("\\", "/"),
+    n: blocks.slice(0, i + 1).filter((b) => b.file === block.file).length,
+  }));
+
+  it.each(numbered)(
+    "$path block $n runs on $db",
+    async ({ db, code }) => {
       await session.reset(seedFor(parseDbName(db) ?? "sample"));
-      expect({ file, db, code, error: (await session.exec(code)).error }).toEqual({ file, db, code, error: null });
-    }
-  }, 300_000);
+      expect({ code, error: (await session.exec(code)).error }).toEqual({ code, error: null });
+    },
+    30_000,
+  );
 
   it("finds lesson 07's books in the sample", async () => {
     await session.reset(seedFor("sample"));
