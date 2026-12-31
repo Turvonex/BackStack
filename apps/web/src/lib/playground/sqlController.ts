@@ -9,15 +9,16 @@ export type SqlState = { ready: boolean; failed: boolean; batch: SqlBatch | null
 export type SqlController = {
   run(sql: string): Promise<void>;
   reset(): Promise<void>;
-  switchTo(db: DbName): Promise<void>;
+  /** `query` is the learner's own editor text, saved with the choice; null when it is unedited lesson code. */
+  switchTo(db: DbName, query: string | null): Promise<void>;
   close(): void;
 };
 
 type Options = {
   open: (seed: string) => Promise<PgSession>;
   db: DbName;
-  /** Keeps the learner's choice of database. */
-  save: (db: DbName) => void;
+  /** Keeps the learner's query with their choice of database. */
+  save: (query: string, db: DbName) => void;
   onChange: (state: SqlState) => void;
 };
 
@@ -65,9 +66,9 @@ export function makeSqlController({ open, db, save, onChange }: Options): SqlCon
       if (mine === generation) update({ batch });
     },
     reset: rebuild,
-    switchTo(next) {
+    switchTo(next, query) {
       current = next;
-      save(next);
+      if (query !== null) save(query, next);
       return rebuild();
     },
     close() {

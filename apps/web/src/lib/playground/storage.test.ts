@@ -18,6 +18,8 @@ import {
   DB_KEY,
   readDb,
   saveDb,
+  readSaved,
+  readSqlBackup,
 } from "./storage";
 
 function memory() {
@@ -148,5 +150,38 @@ describe("saveQuery", () => {
     saveQuery(store, "select 1", "notes@14");
     expect(readSql(store)).toBe("select 1");
     expect(readDb(store)).toBe("notes@14");
+  });
+});
+
+describe("the saved query and database are a pair", () => {
+  it("gives back both", () => {
+    const store = memory();
+    saveQuery(store, "select 1", "notes@14");
+    expect(readSaved(store)).toEqual({ code: "select 1", db: "notes@14" });
+  });
+
+  it("opens the starter on sample when no query is saved, whatever database was chosen", () => {
+    const store = memory();
+    expect(readSaved(store)).toEqual({ code: STARTER_SQL, db: "sample" });
+    saveDb(store, "bookshop");
+    expect(readSaved(store)).toEqual({ code: STARTER_SQL, db: "sample" });
+  });
+
+  it("backs the pair up together, so a later database choice doesn't change it", () => {
+    const store = memory();
+    saveQuery(store, "select 42", "notes@14");
+    backupSaved(store, "sql");
+    saveQuery(store, "lesson code", "bookshop");
+    expect(readSqlBackup(store)).toEqual({ code: "select 42", db: "notes@14" });
+    clearBackup(store, "sql");
+    expect(readSqlBackup(store)).toBeNull();
+    expect([...store.map.keys()].filter((k) => k.includes("backup"))).toEqual([]);
+  });
+
+  it("restores on sample when the backup has no database", () => {
+    const store = memory();
+    store.setItem(`${SQL_KEY}_backup`, "select 7");
+    store.setItem(DB_KEY, "bookshop");
+    expect(readSqlBackup(store)).toEqual({ code: "select 7", db: "sample" });
   });
 });

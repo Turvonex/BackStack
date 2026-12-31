@@ -7,11 +7,19 @@ import { NOTES_LESSONS, type DbName } from "@/lib/playground/databases";
 import { isMissingTable, makePgSession } from "@/lib/playground/pgSession";
 import { loadPglite } from "@/lib/playground/pglite";
 import { makeSqlController, type SqlController, type SqlState } from "@/lib/playground/sqlController";
-import { backupSaved, clearBackup, readBackup, readDb, readSql, saveDb, saveQuery, STARTER_SQL } from "@/lib/playground/storage";
+import { backupSaved, clearBackup, readSaved, readSqlBackup, saveQuery, STARTER_SQL } from "@/lib/playground/storage";
 import { ResultTables } from "./ResultTables";
 
 const SAVE_DELAY = 400;
 const STARTING: SqlState = { ready: false, failed: false, batch: null };
+
+function keep(query: string, db: DbName) {
+  try {
+    saveQuery(window.localStorage, query, db);
+  } catch {
+    // Storage blocked: the work just isn't kept.
+  }
+}
 
 const openSession = (seed: string) => loadPglite().then((create) => makePgSession(create, seed));
 
@@ -35,8 +43,11 @@ export function SqlTab({ lang, initialCode, initialDb }: { lang: Lang; initialCo
   const controller = useRef<SqlController | null>(null);
   // The learner's saved query and its database, kept aside when a lesson's code replaced it.
   const [backup, setBackup] = useState<{ code: string; db: DbName } | null>(null);
-  // The picker's database, readable from the delayed save.
+  // The picker's database and the editor's text, readable from the delayed save and the picker.
   const dbRef = useRef(db);
+  const queryRef = useRef(query);
+  // False while the editor shows a lesson's code the learner hasn't touched: it is never saved.
+  const own = useRef(initialCode === null);
   // Only the learner's own edits are saved, so opening a lesson's code doesn't overwrite saved work.
   const unsaved = useRef<string | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -44,11 +55,7 @@ export function SqlTab({ lang, initialCode, initialDb }: { lang: Lang; initialCo
   const flush = useCallback(() => {
     clearTimeout(timer.current);
     if (unsaved.current === null) return;
-    try {
-      saveQuery(window.localStorage, unsaved.current, dbRef.current);
-    } catch {
-      // Storage blocked: the work just isn't kept.
-    }
+    keep(unsaved.current, dbRef.current);
     unsaved.current = null;
   }, []);
 
@@ -56,15 +63,16 @@ export function SqlTab({ lang, initialCode, initialDb }: { lang: Lang; initialCo
     if (initialCode !== null) {
       try {
         backupSaved(window.localStorage, "sql");
-        const code = readBackup(window.localStorage, "sql");
-        setBackup(code === null ? null : { code, db: readDb(window.localStorage) });
+        setBackup(readSqlBackup(window.localStorage));
       } catch {
         // Storage blocked: nothing was saved to keep.
       }
       return;
     }
     try {
-      setQuery(readSql(window.localStorage));
+      const saved = readSaved(window.localStorage).code;
+      queryRef.current = saved;
+      setQuery(saved);
     } catch {
       // Storage blocked: keep the starter.
     }
@@ -82,7 +90,7 @@ export function SqlTab({ lang, initialCode, initialDb }: { lang: Lang; initialCo
     let first: DbName = initialDb ?? "sample";
     if (initialDb === null) {
       try {
-        first = readDb(window.localStorage);
+        first = readSaved(window.localStorage).db;
       } catch {
         // Storage blocked: the sample.
       }
@@ -93,21 +101,21 @@ export function SqlTab({ lang, initialCode, initialDb }: { lang: Lang; initialCo
     const made = makeSqlController({
       open: openSession,
       db: first,
-      save: (name) => {
-        try {
-          saveDb(window.localStorage, name);
-        } catch {
-          // Storage blocked: the choice just isn't kept.
-        }
-      },
+      save: keep,
       onChange: setState,
     });
     controller.current = made;
     return () => made.close();
   }, [initialDb]);
 
-  function edit(text: string) {
+  function show(text: string) {
+    own.current = true;
+    queryRef.current = text;
     setQuery(text);
+  }
+
+  function edit(text: string) {
+    show(text);
     unsaved.current = text;
     clearTimeout(timer.current);
     timer.current = setTimeout(flush, SAVE_DELAY);
@@ -120,7 +128,22 @@ export function SqlTab({ lang, initialCode, initialDb }: { lang: Lang; initialCo
   function choose(next: DbName) {
     dbRef.current = next;
     setDb(next);
-    void controller.current?.switchTo(next);
+    // The choice is saved with the query, so a delayed save has nothing left to do.
+    const text = own.current ? queryRef.current : null;
+    if (text !== null) {
+      clearTimeout(timer.current);
+      unsaved.current = null;
+    }
+    void controller.current?.switchTo(next, text);
+  }
+
+  /** Puts a whole query in the editor with the database it runs on, and saves the two as a pair. */
+  function replace(text: string, name: DbName) {
+    show(text);
+    if (name !== dbRef.current) return choose(name);
+    clearTimeout(timer.current);
+    unsaved.current = null;
+    keep(text, name);
   }
 
   // Before the first start the picker waits; after a failed rebuild it stays usable.
@@ -176,7 +199,7 @@ export function SqlTab({ lang, initialCode, initialDb }: { lang: Lang; initialCo
           size="sm"
           onClick={() => {
             if (query !== STARTER_SQL && !window.confirm(t(lang, "playground.starterConfirm"))) return;
-            edit(STARTER_SQL);
+            replace(STARTER_SQL, "sample");
           }}
         >
           {t(lang, "playground.sql.starter")}
@@ -187,8 +210,7 @@ export function SqlTab({ lang, initialCode, initialDb }: { lang: Lang; initialCo
             size="sm"
             onClick={() => {
               // The saved query goes back to the database it was written for.
-              if (backup.db !== dbRef.current) choose(backup.db);
-              edit(backup.code);
+              replace(backup.code, backup.db);
               try {
                 clearBackup(window.localStorage, "sql");
               } catch {

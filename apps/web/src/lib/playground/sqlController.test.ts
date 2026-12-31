@@ -48,13 +48,13 @@ describe("sqlController", () => {
     expect(s.state().batch).toEqual(batch(1));
   });
 
-  it("switching rebuilds from the new seed, saves the choice and clears the results", async () => {
+  it("switching rebuilds from the new seed, saves the query with the choice and clears the results", async () => {
     const s = setup();
     await s.ready();
     await s.controller.run("select 1");
-    const done = s.controller.switchTo("notes@14");
+    const done = s.controller.switchTo("notes@14", "select 2");
     expect(s.state()).toEqual({ ready: false, failed: false, batch: null });
-    expect(s.save).toHaveBeenCalledWith("notes@14");
+    expect(s.save).toHaveBeenCalledWith("select 2", "notes@14");
     await done;
     expect(s.session.reset).toHaveBeenCalledWith(seedFor("notes@14"));
     expect(s.state().ready).toBe(true);
@@ -63,7 +63,7 @@ describe("sqlController", () => {
   it("switches to sample with the playground's seed, not the raw sample script", async () => {
     const s = setup();
     await s.ready();
-    await s.controller.switchTo("sample");
+    await s.controller.switchTo("sample", null);
     expect(s.session.reset).toHaveBeenCalledWith(seedFor("sample"));
   });
 
@@ -74,16 +74,25 @@ describe("sqlController", () => {
     s.session.exec.mockReturnValueOnce(slow.promise);
     const running = s.controller.run("select slow");
     await flush();
-    await (how === "switch" ? s.controller.switchTo("empty") : s.controller.reset());
+    await (how === "switch" ? s.controller.switchTo("empty", null) : s.controller.reset());
     slow.resolve(batch(9));
     await running;
     expect(s.state()).toEqual({ ready: true, failed: false, batch: null });
   });
 
+  // Unedited lesson code: saving it, or its database alone, would break the learner's saved pair.
+  it("saves nothing on a switch when the query isn't the learner's", async () => {
+    const s = setup();
+    await s.ready();
+    await s.controller.switchTo("empty", null);
+    expect(s.save).not.toHaveBeenCalled();
+    expect(s.session.reset).toHaveBeenCalledWith(seedFor("empty"));
+  });
+
   it("reset rebuilds the current database without saving", async () => {
     const s = setup();
     await s.ready();
-    await s.controller.switchTo("empty");
+    await s.controller.switchTo("empty", "select 1");
     s.save.mockClear();
     await s.controller.reset();
     expect(s.session.reset).toHaveBeenLastCalledWith(seedFor("empty"));
@@ -96,8 +105,8 @@ describe("sqlController", () => {
     const first = deferred<void>();
     const second = deferred<void>();
     s.session.reset.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
-    const a = s.controller.switchTo("empty");
-    const b = s.controller.switchTo("sample");
+    const a = s.controller.switchTo("empty", null);
+    const b = s.controller.switchTo("sample", null);
     first.resolve();
     await a;
     expect(s.state().ready).toBe(false);
@@ -108,7 +117,7 @@ describe("sqlController", () => {
 
   it("a switch while Postgres is still loading rebuilds once it has", async () => {
     const s = setup();
-    const switching = s.controller.switchTo("empty");
+    const switching = s.controller.switchTo("empty", null);
     expect(s.session.reset).not.toHaveBeenCalled();
     await s.ready();
     await switching;
@@ -127,7 +136,7 @@ describe("sqlController", () => {
     const s = setup();
     await s.ready();
     s.session.reset.mockRejectedValueOnce(new Error("no memory"));
-    await s.controller.switchTo("empty");
+    await s.controller.switchTo("empty", null);
     expect(s.state()).toEqual({ ready: true, failed: true, batch: null });
     await s.controller.reset();
     expect(s.state()).toEqual({ ready: true, failed: false, batch: null });

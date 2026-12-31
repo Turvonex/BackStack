@@ -16,7 +16,7 @@ export const HANDOFF_KEY = "bs_playground_handoff";
 const MAX_CODE = 100_000;
 
 export const STARTER_SQL = `-- The sample has three tables: users, posts and orders.
--- Run with Ctrl+Enter (Cmd+Enter on a Mac). Reset brings the sample back.
+-- Run with Ctrl+Enter (Cmd+Enter on a Mac). Reset rebuilds the database you picked.
 select u.name, count(o.id) as orders, round(sum(o.total_cents) / 100.0, 2) as spent
 from users u
 left join orders o on o.user_id = u.id and o.status = 'paid'
@@ -97,6 +97,12 @@ export function saveQuery(store: Store, text: string, db: DbName): void {
   saveDb(store, db);
 }
 
+/** What the SQL tab opens with. With no saved query it is the starter, which only runs on the sample. */
+export function readSaved(store: Store): { code: string; db: DbName } {
+  const code = get(store, SQL_KEY);
+  return code === null ? { code: STARTER_SQL, db: "sample" } : { code, db: readDb(store) };
+}
+
 export function readNodeFiles(store: Store): NodeFiles {
   const value = parse(get(store, NODE_KEY)) as { "server.js"?: unknown } | null;
   return typeof value?.["server.js"] === "string" ? { "server.js": value["server.js"] } : { "server.js": STARTER_SERVER };
@@ -125,11 +131,20 @@ export function takeHandoff(store: Store): Handoff | null {
 }
 
 const BACKUP = { sql: `${SQL_KEY}_backup`, node: `${NODE_KEY}_backup` } as const;
+const BACKUP_DB = `${DB_KEY}_backup`;
 
 /** Before lesson code replaces the editor, keep the learner's saved work so it can come back. */
 export function backupSaved(store: Store, which: "sql" | "node"): void {
   const saved = get(store, which === "sql" ? SQL_KEY : NODE_KEY);
-  if (saved !== null) set(store, BACKUP[which], saved);
+  if (saved === null) return;
+  set(store, BACKUP[which], saved);
+  if (which === "sql") set(store, BACKUP_DB, readDb(store));
+}
+
+/** The backed-up query with the database it was written for, or null. */
+export function readSqlBackup(store: Store): { code: string; db: DbName } | null {
+  const code = get(store, BACKUP.sql);
+  return code === null ? null : { code, db: parseDbName(get(store, BACKUP_DB)) ?? "sample" };
 }
 
 /** The backed-up query or server.js, or null. */
@@ -143,6 +158,7 @@ export function readBackup(store: Store, which: "sql" | "node"): string | null {
 export function clearBackup(store: Store, which: "sql" | "node"): void {
   try {
     store.removeItem(BACKUP[which]);
+    if (which === "sql") store.removeItem(BACKUP_DB);
   } catch {
     // nothing to clear
   }
