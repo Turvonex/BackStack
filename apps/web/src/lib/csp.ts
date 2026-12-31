@@ -7,8 +7,9 @@
 export const CSP_REPORT_PATH = "/csp-report";
 const DEFAULT_VIDEO_BASE = "https://www.youtube-nocookie.com/embed/";
 // The playground's Node tab (StackBlitz WebContainers) frames its sandbox and fetches packages here.
-const WEBCONTAINER_FRAME = "https://*.webcontainer-api.io";
-const WEBCONTAINER_CONNECT = [WEBCONTAINER_FRAME, "https://*.stackblitz.com", "https://*.staticblitz.com"];
+// @webcontainer/api boots through an iframe at https://stackblitz.com/headless.
+const WEBCONTAINER_FRAME = ["https://*.webcontainer-api.io", "https://stackblitz.com"];
+const WEBCONTAINER_CONNECT = ["https://*.webcontainer-api.io", "https://*.stackblitz.com", "https://*.staticblitz.com"];
 
 function originOf(url: string | undefined): string | null {
   if (!url) return null;
@@ -33,7 +34,7 @@ export function buildCsp({ dev, apiUrl, videoBase }: { dev: boolean; apiUrl: str
     "font-src": ["'self'"],
     // The browser calls the API either through this site's /api path or at its own address.
     "connect-src": ["'self'", ...(api ? [api] : []), ...WEBCONTAINER_CONNECT, ...(dev ? ["ws:"] : [])],
-    "frame-src": [...(video ? [video] : []), WEBCONTAINER_FRAME],
+    "frame-src": [...(video ? [video] : []), ...WEBCONTAINER_FRAME],
     "worker-src": ["'self'", "blob:"],
     "object-src": ["'none'"],
     "base-uri": ["'self'"],

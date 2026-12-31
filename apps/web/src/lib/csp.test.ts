@@ -28,7 +28,7 @@ describe("buildCsp", () => {
   });
 
   it("lets the playground frame its Node sandbox", () => {
-    expect(prod.get("frame-src")).toContain("https://*.webcontainer-api.io");
+    expect(prod.get("frame-src")).toEqual(expect.arrayContaining(["https://*.webcontainer-api.io", "https://stackblitz.com"]));
   });
 
   it("adds nothing for an API reached through this site's own /api path", () => {
@@ -48,9 +48,9 @@ describe("buildCsp", () => {
   });
 
   it("allows lesson videos from the embed host, plus the playground's sandbox", () => {
-    expect(prod.get("frame-src")).toEqual(["https://www.youtube-nocookie.com", "https://*.webcontainer-api.io"]);
+    expect(prod.get("frame-src")).toEqual(["https://www.youtube-nocookie.com", "https://*.webcontainer-api.io", "https://stackblitz.com"]);
     const custom = directives(buildCsp({ dev: false, apiUrl: "", videoBase: "https://player.vimeo.com/video/" }));
-    expect(custom.get("frame-src")).toEqual(["https://player.vimeo.com", "https://*.webcontainer-api.io"]);
+    expect(custom.get("frame-src")).toEqual(["https://player.vimeo.com", "https://*.webcontainer-api.io", "https://stackblitz.com"]);
   });
 
   it("sends reports to this site", () => {
