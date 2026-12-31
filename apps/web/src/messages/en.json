@@ -405,7 +405,7 @@
   "playground.tab.local": "Go and Rust",
   "playground.loading": "Loading…",
   "playground.saved": "Saved on this device",
-  "playground.sql.intro": "A sample database with users, posts and orders. Any statement works; Reset brings the sample back.",
+  "playground.sql.intro": "A sample database with users, posts, orders and books. Any statement works; Reset brings the sample back.",
   "playground.sql.editor": "SQL",
   "playground.sql.run": "Run",
   "playground.sql.runHint": "Ctrl+Enter",
@@ -442,5 +442,6 @@
   "playground.open": "Open in playground",
   "playground.node.stopped": "Server not listening on port 3000. Check the terminal.",
   "playground.node.notReady": "Node is still starting. Try again in a moment.",
-  "playground.node.timeout": "No answer after {seconds} seconds"
+  "playground.node.timeout": "No answer after {seconds} seconds",
+  "playground.sql.noTable": "The sample has users, posts, orders and books. Lesson code may need its own CREATE TABLE first."
 }

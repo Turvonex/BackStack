@@ -51,14 +51,16 @@ export function codeLabel(className: string | undefined): string | null {
 }
 
 /**
- * A lesson code block: language label and copy button above the code, plus "Open in playground" for
- * SQL and JavaScript. `switcher` (Node lessons' TypeScript | JavaScript buttons) takes the label's place.
+ * A lesson code block: language label and copy button above the code, plus "Open in playground" on
+ * SQL and JavaScript blocks marked for it. `switcher` (Node lessons' TypeScript | JavaScript buttons) takes the label's place.
  */
 export function CodeBlock({ switcher, ...props }: ComponentProps<"pre"> & { switcher?: ReactNode }) {
   const child = props.children;
-  const className = isValidElement<{ className?: string }>(child) ? child.props.className : undefined;
+  const childProps = isValidElement<Record<string, unknown>>(child) ? child.props : undefined;
+  const className = typeof childProps?.className === "string" ? childProps.className : undefined;
   const label = codeLabel(className);
-  const tab = playgroundTab(className);
+  // Only blocks the lesson marks (```sql playground, see remarkPlayground) run as they are.
+  const tab = childProps?.["data-playground"] !== undefined ? playgroundTab(className) : null;
   const code = textOf(child).replace(/\n$/, "");
   return (
     <figure className="code-block">

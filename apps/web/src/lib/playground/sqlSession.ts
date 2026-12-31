@@ -51,6 +51,11 @@ export function makeSqlSession(SQL: SqlJsStatic, seed: string): SqlSession {
   };
 }
 
+/** True for SQLite's "no such table" error: lesson code often needs its own CREATE TABLE first. */
+export function isMissingTable(error: string | null): boolean {
+  return error?.startsWith("no such table") ?? false;
+}
+
 let loading: Promise<SqlJsStatic> | null = null;
 
 /** Loads sql.js on demand and opens a session on the sample; the wasm is served from /sql/. */

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "re
 import { Button } from "@/components/ui/Button";
 import { fieldClass } from "@/components/tryit/Shared";
 import { t, type Lang } from "@/lib/i18n";
-import { loadSqlSession, type SqlBatch, type SqlSession } from "@/lib/playground/sqlSession";
+import { isMissingTable, loadSqlSession, type SqlBatch, type SqlSession } from "@/lib/playground/sqlSession";
 import { readSql, saveSql, STARTER_SQL } from "@/lib/playground/storage";
 import { ResultTables } from "./ResultTables";
 
@@ -121,6 +121,7 @@ export function SqlTab({ lang, initialCode }: { lang: Lang; initialCode: string 
         {failed ? <p className="mt-3 text-sm text-err">{t(lang, "playground.sql.failed")}</p> : null}
         {!session && !failed ? <p className="mt-3 text-sm text-subtle">{t(lang, "playground.loading")}</p> : null}
         {batch?.error ? <code className="mt-3 block whitespace-pre-wrap break-words text-[13px] text-err">{batch.error}</code> : null}
+        {isMissingTable(batch?.error ?? null) ? <p className="mt-1.5 text-[12.5px] text-subtle">{t(lang, "playground.sql.noTable")}</p> : null}
         {batch && batch.changes > 0 ? <p className="mt-3 text-sm text-muted">{t(lang, "playground.sql.changed", { n: batch.changes })}</p> : null}
         {batch && !batch.error && batch.changes === 0 && batch.results.length === 0 ? (
           <p className="mt-3 text-sm text-muted">{t(lang, "playground.sql.done")}</p>

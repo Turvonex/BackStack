@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import initSqlJs from "sql.js";
 import { beforeAll, describe, expect, it } from "vitest";
 import { SAMPLE_SQL } from "./sample";
-import { makeSqlSession, type SqlSession } from "./sqlSession";
+import { isMissingTable, makeSqlSession, type SqlSession } from "./sqlSession";
 
 const require = createRequire(import.meta.url);
 let session: SqlSession;
@@ -54,5 +54,12 @@ describe("SQL session", () => {
     expect(session.exec("update orders set status = 'paid' where id = 6; create table t (x); pragma user_version;").changes).toBe(1);
     expect(session.exec("create table t2 (x)").changes).toBe(0);
     session.reset();
+  });
+
+  it("spots an error about a table the sample doesn't have", () => {
+    const error = session.exec("select * from notes").error;
+    expect(isMissingTable(error)).toBe(true);
+    expect(isMissingTable(session.exec("selec 1").error)).toBe(false);
+    expect(isMissingTable(null)).toBe(false);
   });
 });

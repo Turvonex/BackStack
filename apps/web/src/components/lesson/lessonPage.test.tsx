@@ -59,11 +59,21 @@ describe("playgroundTab", () => {
 });
 
 describe("Open in playground", () => {
-  const block = (lang: string) => renderToStaticMarkup(<CodeBlock>{fence(lang, "x")}</CodeBlock>);
+  const block = (lang: string, marked = true) =>
+    renderToStaticMarkup(
+      <CodeBlock>
+        <code className={`language-${lang}`} {...(marked ? { "data-playground": "" } : {})}>x</code>
+      </CodeBlock>,
+    );
 
-  it("is offered on SQL and JavaScript blocks", () => {
+  it("is offered on SQL and JavaScript blocks marked for the playground", () => {
     expect(block("sql")).toContain("Open in playground");
     expect(block("js")).toContain("Open in playground");
+  });
+
+  it("is not offered on unmarked blocks: most lesson code needs its own tables or packages", () => {
+    expect(block("sql", false)).not.toContain("Open in playground");
+    expect(block("js", false)).not.toContain("Open in playground");
   });
 
   it("is not offered on other languages", () => {
@@ -75,7 +85,7 @@ describe("Open in playground", () => {
     const pane = (lang: string) =>
       renderToStaticMarkup(
         <Pre>
-          <code className={`language-${lang}`} data-flavored="">x</code>
+          <code className={`language-${lang}`} data-flavored="" data-playground="">x</code>
         </Pre>,
       );
     expect(pane("js")).toContain("aria-pressed");

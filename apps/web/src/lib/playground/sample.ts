@@ -1,4 +1,4 @@
-/** The playground's sample database: users, their posts and their orders. */
+/** The playground's sample database: users, their posts and their orders, plus lesson 07's books. */
 export const SAMPLE_SQL = `
 CREATE TABLE users (
   id INTEGER PRIMARY KEY,
@@ -59,4 +59,15 @@ INSERT INTO orders (id, user_id, total_cents, status, created_at) VALUES
   (13, 8, 750, 'paid', '2026-04-19'),
   (14, 8, 750, 'paid', '2026-05-19'),
   (15, 2, 2000, 'pending', '2026-05-30');
+
+CREATE TABLE books (
+  id INTEGER PRIMARY KEY,
+  title TEXT NOT NULL,
+  author TEXT NOT NULL,
+  year INTEGER
+);
+INSERT INTO books (id, title, author, year) VALUES
+  (1, 'Pather Panchali', 'Bibhutibhushan Bandyopadhyay', 1929),
+  (2, 'Gitanjali', 'Rabindranath Tagore', 1910),
+  (3, 'Lajja', 'Taslima Nasrin', 1993);
 `;
