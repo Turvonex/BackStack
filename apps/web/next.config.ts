@@ -2,6 +2,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { NextConfig } from "next";
 import { buildCsp, CSP_REPORT_PATH } from "./src/lib/csp";
+import { headersConfig, PLAYGROUND_HEADERS } from "./src/lib/playground/headers";
 
 // NEXT_PUBLIC_API_URL is inlined at build time and falls back to localhost, so a
 // production build without it would deploy a site that can't reach the API. Fail loudly.
@@ -39,7 +40,7 @@ const nextConfig: NextConfig = {
   poweredByHeader: false,
   ...(isVercelPreview && apiUrlMissing ? { env: { NEXT_PUBLIC_API_URL: "" } } : {}),
   async headers() {
-    return [{ source: "/:path*", headers: securityHeaders }];
+    return headersConfig(securityHeaders, PLAYGROUND_HEADERS);
   },
   // /api/* is forwarded to the backend by src/proxy.ts (it also adds the visitor IP).
   transpilePackages: ["@backstack/shared", "@backstack/challenges"],
